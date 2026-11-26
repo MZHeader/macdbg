@@ -1106,7 +1106,7 @@
   let defensesOpen = false;
   const DEF_SECTIONS = [
     ['Recommended', [
-      ['analysis_cloak', 'Analysis cloak', 'environment · parent · VM/hardware · images · text integrity'],
+      ['analysis_cloak', 'Analysis cloak', 'environment · parent · VM files and hardware · images · text integrity'],
       ['auto_clock', 'Hide debugger pauses', 'automatic OS clocks and ARM counters · enable at entry']
     ]],
     ['Advanced / individual defenses', [

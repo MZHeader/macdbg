@@ -34,7 +34,7 @@ class DeferredCloakHookTests(unittest.TestCase):
         cloak = self.cloak()
         self.assertTrue(cloak.validate_resume()[0])
         self.assertEqual(cloak.status()['deferred'], 1)
-        self.assertEqual(cloak.status()['resolved'], 3)
+        self.assertEqual(cloak.status()['resolved'], len(cloak._ENTRY_SYMBOLS) - 1)
 
     def test_unresolved_location_blocks_once_framework_is_loaded(self):
         self.assertFalse(self.cloak(loaded=True).validate_resume()[0])

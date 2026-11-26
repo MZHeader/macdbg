@@ -23,7 +23,7 @@ class SurfaceContractTests(unittest.TestCase):
         self.assertIn("['Recommended'", APP_SOURCE)
         self.assertIn("['analysis_cloak', 'Analysis cloak'", APP_SOURCE)
         self.assertIn(
-            "environment · parent · VM/hardware · images · "
+            "environment · parent · VM files and hardware · images · "
             "text integrity",
             APP_SOURCE,
         )

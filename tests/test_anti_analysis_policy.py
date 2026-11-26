@@ -1,4 +1,5 @@
 import unittest
+from macdbg.core.vm_files import hidden_vm_path
 
 from macdbg.core.anti_analysis import (
     FORBIDDEN_ENV, IMAGE_MARKERS, IOKIT_SPOOFS, SYSCTL_SPOOFS, TOOL_MARKERS,
@@ -7,6 +8,21 @@ from macdbg.core.anti_analysis import (
 
 
 class PolicyTests(unittest.TestCase):
+    def test_vm_file_rules(self):
+        for path in (
+            b"/Library/Application Support/VMWare Tools", b"/Library/Application Support/Parallels Tools/",
+            b"/Library/Parallels Guest Tools/guest-agent", b"/usr/bin/prl_cc", b"/usr/bin/prl_tools_service",
+            b"/dev/vmci", b"/dev/prl_ve", b"/dev/prl_pmem", b"//LIBRARY//Application Support/./VMware Tools/tools.conf",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(hidden_vm_path(path))
+        for path in (
+            b"/Library/Parallels Guest Tools Backup/file", b"/dev/vmci2", b"/tmp/prl_cc",
+            b"/usr/bin/prl_cc.old", b"dev/prl_ve", b"/Library/Parallels Guest Tools/../other",
+        ):
+            with self.subTest(path=path):
+                self.assertFalse(hidden_vm_path(path))
+
     def test_filters_only_forbidden_environment_names(self):
         env = ["PATH=/usr/bin", "DYLD_INSERT_LIBRARIES=/tmp/x.dylib",
                "NSZombieEnabled=YES", "SAFE_DYLD_INSERT_LIBRARIES=keep"]

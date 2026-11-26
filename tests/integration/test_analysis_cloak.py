@@ -106,6 +106,67 @@ def _gui_all_engine(agent):
 
 
 class AnalysisCloakIntegrationTests(unittest.TestCase):
+    def test_vm_file_probes_return_native_enoent(self):
+        result = support.run_core_probe('''
+            import json, os, tempfile
+            from pathlib import Path
+            from macdbg.agent.session import AgentSession
+            from macdbg.core import vm_files
+            from tests.integration.support import FIXTURE
+
+            results = []
+            with tempfile.TemporaryDirectory() as directory:
+                marker = Path(directory) / "prl_cc"
+                neighbor = Path(directory) / "prl_cc.old"
+                for path in (marker, neighbor):
+                    path.write_bytes(b"present")
+                # Exercise a genuinely present artifact without installing VM tools.
+                vm_files.TOOL_FILES |= {os.fsencode(marker).lower()}
+                for enabled in (False, True):
+                    args = ["vm_files", str(marker), str(neighbor), str(int(enabled))]
+                    guest_paths = [
+                        "/Library/Application Support/VMware Tools/tools.conf",
+                        "/Library/Application Support/Parallels Tools",
+                        "/Library/Parallels Guest Tools", "/usr/bin/prl_cc",
+                        "/usr/bin/prl_tools_service", "/dev/vmci", "/dev/prl_ve", "/dev/prl_pmem",
+                    ] if enabled else []
+                    args.extend(guest_paths)
+                    session = AgentSession(str(FIXTURE), args)
+                    try:
+                        assert session.start()["ok"]
+                        ok, message = session.dbg.enable_analysis_cloak()
+                        assert ok, message
+                        if enabled:
+                            assert session.dispatch("tracer_enable", {"hooks": ["stat", "open"]})["ok"]
+                        else:
+                            assert session.dbg.disable_analysis_cloak()[0]
+                        out = session.dispatch("continue", {"timeout": 20})
+                        hits = session.dbg.analysis_events.snapshot()["hits"]
+                        masked = {r["original"]["path"] for r in hits
+                                  if r.get("replacement") == {"return": -1, "errno": 2}}
+                        assert set(guest_paths) <= masked, masked
+                        if enabled:
+                            traced = session.dispatch("trace_hits", {})["hits"]
+                            assert any(str(marker) in r["call"] for r in traced), traced
+                            tids = {r["tid"] for r in hits if r.get("original") ==
+                                    {"call": "access", "path": str(marker)}}
+                            assert len(tids) == 3, tids
+                        calls = [r["original"]["call"] for r in hits
+                                 if r.get("original", {}).get("path") == str(marker)]
+                        results.append([out, calls, marker.read_text(), neighbor.read_text()])
+                    finally:
+                        session.shutdown(save=False)
+            print(json.dumps(results))
+        ''', timeout=65)
+        for enabled, (out, calls, marker, neighbor) in enumerate(result):
+            self.assertEqual(out.get("exit", {}).get("code"), 0, out)
+            self.assertEqual((marker, neighbor), ("present", "present"))
+            if enabled:
+                self.assertTrue({"stat", "lstat", "fstatat", "access", "faccessat",
+                                 "__open", "__openat"}.issubset(calls), calls)
+            else:
+                self.assertEqual(calls, [])
+
     def assert_cloak_status(self, agent):
         status = agent.cmd("status")
         defenses = status["defenses"]

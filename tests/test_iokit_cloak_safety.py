@@ -3,7 +3,7 @@ import types
 import unittest
 from unittest import mock
 
-from macdbg.core.anti_analysis import AnalysisCloak
+from macdbg.core.anti_analysis import AnalysisCloak, vm_files
 
 
 class FakeError:
@@ -334,6 +334,12 @@ class IOKitCFStringTests(unittest.TestCase):
 
 
 class IOKitDeferredHookTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(vm_files, "create_probe_hook",
+                                    side_effect=lambda d, name: d.target.BreakpointCreateByName(name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_absent_iokit_hook_is_retained_deferred_then_resolves(self):
         debugger = DeferredDebugger(locations={
             "IORegistryEntryCreateCFProperty": 0,
@@ -344,14 +350,14 @@ class IOKitDeferredHookTests(unittest.TestCase):
 
         self.assertTrue(ok, message)
         self.assertIn("1 deferred", message)
-        self.assertEqual(cloak.status()["resolved"], 3)
+        self.assertEqual(cloak.status()["resolved"], len(cloak._ENTRY_SYMBOLS) - 1)
         self.assertEqual(cloak.status()["deferred"], 1)
         iokit_id = next(bp_id for bp_id, name in cloak._entry_hooks.items()
                         if name == "IORegistryEntryCreateCFProperty")
         self.assertIn(iokit_id, cloak.hidden_bp_ids())
 
         debugger.target.FindBreakpointByID(iokit_id).locations = 1
-        self.assertEqual(cloak.status()["resolved"], 4)
+        self.assertEqual(cloak.status()["resolved"], len(cloak._ENTRY_SYMBOLS))
         self.assertEqual(cloak.status()["deferred"], 0)
 
         self.assertTrue(cloak.disable()[0])

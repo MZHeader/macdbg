@@ -3,6 +3,8 @@
 #include <string.h>
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <pthread.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <CommonCrypto/CommonDigest.h>
@@ -476,8 +478,58 @@ static int check_combined(const char *digest, const char *dylib) {
     return 0;
 }
 
+static void *worker_file_probe(void *path) {
+    errno = EBUSY;
+    return access(path, F_OK) == -1 && errno == ENOENT ? NULL : path;
+}
+
+static int check_file_probes(const char *path, int hidden) {
+    struct stat info;
+    int fd;
+    FILE *stream;
+    // Seed errno so forgetting to set it cannot pass because of an earlier call.
+#define CHECK_PROBE(call) do {                                           \
+    errno = EBUSY;                                                       \
+    int rc = (call);                                                     \
+    if (hidden ? (rc != -1 || errno != ENOENT) : (rc < 0)) {            \
+        fprintf(stderr, "%s on %s: rc=%d errno=%d\n", #call, path, rc, errno); \
+        return 1;                                                        \
+    }                                                                    \
+} while (0)
+    CHECK_PROBE(stat(path, &info));
+    CHECK_PROBE(lstat(path, &info));
+    CHECK_PROBE(fstatat(-1, path, &info, 0));
+    CHECK_PROBE(access(path, F_OK));
+    CHECK_PROBE(faccessat(-1, path, F_OK, 0));
+    CHECK_PROBE(fd = open(path, O_RDONLY));
+    if (fd >= 0) close(fd);
+    CHECK_PROBE(fd = openat(-1, path, O_RDONLY));
+    if (fd >= 0) close(fd);
+    CHECK_PROBE((stream = fopen(path, "r")) ? 0 : -1);
+    if (stream) fclose(stream);
+    if (hidden) {
+        CHECK_PROBE(open(path, O_WRONLY | O_TRUNC));
+        pthread_t workers[2];
+        for (int i = 0; i < 2; i++)
+            if (pthread_create(&workers[i], NULL, worker_file_probe, (void *)path)) return 1;
+        for (int i = 0; i < 2; i++) {
+            void *failure;
+            if (pthread_join(workers[i], &failure) || failure) return 1;
+        }
+    }
+#undef CHECK_PROBE
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) return 64;
+    if (strcmp(argv[1], "vm_files") == 0 && argc >= 5) {
+        for (int i = 5; i < argc; i++) {
+            errno = EBUSY;
+            if (access(argv[i], F_OK) != -1 || errno != ENOENT) return 1;
+        }
+        return check_file_probes(argv[2], atoi(argv[4])) || check_file_probes(argv[3], 0);
+    }
     if (strcmp(argv[1], "wait") == 0) { sleep(30); return 0; }
     if (strcmp(argv[1], "timing") == 0) return check_timing();
     if (strcmp(argv[1], "ptraced") == 0) return check_ptraced();

@@ -3,6 +3,8 @@ import errno
 import re
 from typing import Iterable, Optional, Sequence, Union
 
+from . import vm_files
+
 
 FORBIDDEN_ENV = frozenset({
     "DYLD_INSERT_LIBRARIES", "DYLD_FORCE_FLAT_NAMESPACE",
@@ -85,7 +87,7 @@ def _escape_c_string(text: str) -> str:
 class AnalysisCloak:
     _ENTRY_SYMBOLS = (
         "proc_pidpath", "sysctlbyname", "IORegistryEntryCreateCFProperty",
-        "_dyld_get_image_name",
+        "_dyld_get_image_name", *vm_files.PATH_REGISTERS,
     )
     _EXISTING_DEFENSES = (
         ("anti_sysctl", "_scrub_ptraced"),
@@ -186,20 +188,25 @@ class AnalysisCloak:
         create_bp = getattr(target, "BreakpointCreateByName", None)
         if create_bp is not None:
             for symbol in self._ENTRY_SYMBOLS:
-                bp = create_bp(symbol)
+                try:
+                    bp = (vm_files.create_probe_hook(self.debugger, symbol)
+                          if symbol in vm_files.PATH_REGISTERS else create_bp(symbol))
+                    hook_error = "symbol not found"
+                except ValueError as error:
+                    bp = None
+                    hook_error = str(error)
                 can_defer = (
                     symbol == "IORegistryEntryCreateCFProperty"
                     and not self._module_loaded("IOKit"))
-                if (not bp.IsValid()
+                if (bp is None or not bp.IsValid()
                         or (bp.GetNumLocations() == 0 and not can_defer)):
-                    if bp.IsValid():
+                    if bp is not None and bp.IsValid():
                         target.BreakpointDelete(bp.GetID())
                     self._delete_breakpoints(self._bp_ids)
                     self._bp_ids.clear()
                     self._entry_hooks.clear()
                     self._rollback_existing(acquired)
-                    return (False, "could not enable {} cloak: symbol not found"
-                            .format(symbol))
+                    return False, "could not enable {} cloak: {}".format(symbol, hook_error)
                 self._bp_ids.add(bp.GetID())
                 self._entry_hooks[bp.GetID()] = symbol
 
@@ -331,6 +338,31 @@ class AnalysisCloak:
             owned_existing.update(bp_ids)
         return (set(self._bp_ids) | set(self._return_hooks)
                 | owned_existing)
+
+    def mask_pending_file_probes(self):
+        """A single LLDB continue can release several threads stopped at probes."""
+        import lldb
+        for thread in self.debugger.process:
+            if thread.GetStopReason() != lldb.eStopReasonBreakpoint:
+                continue
+            for i in range(0, thread.GetStopReasonDataCount(), 2):
+                bid = thread.GetStopReasonDataAtIndex(i)
+                name = self._entry_hooks.get(bid)
+                if name not in vm_files.PATH_REGISTERS:
+                    continue
+                frame = thread.GetFrameAtIndex(0)
+                bp = self.debugger.target.FindBreakpointByID(bid)
+                if frame.GetPC() == bp.GetLocationAtIndex(0).GetLoadAddress():
+                    self._mask_file_probe(frame, name)
+                    if self.last_error:
+                        raise RuntimeError(self.last_error)
+                break
+
+    def _mask_file_probe(self, frame, name):
+        try:
+            return vm_files.mask_probe(self.debugger, frame, name)
+        except ValueError as error:
+            return self._critical("{} cloak failed: {}".format(name, error))
 
     def handle_hit(self, bp_id: int, resume: bool = True) -> Optional[str]:
         process = getattr(self.debugger, "process", None)
@@ -497,6 +529,15 @@ class AnalysisCloak:
         entry_kind = self._entry_hooks.get(bp_id)
         if entry_kind is None:
             return None
+        if entry_kind in vm_files.PATH_REGISTERS:
+            # A colocated analyst breakpoint must remain a visible stop. The
+            # resume boundary will still mask the call when execution proceeds.
+            if resume and thread.GetStopReasonDataCount() > 2:
+                return None
+            message = self._mask_file_probe(frame, entry_kind)
+            if self.last_error is None and resume:
+                self.debugger.cont()
+            return message
         if entry_kind == "IORegistryEntryCreateCFProperty":
             return self._handle_iokit_entry(frame, resume=resume)
         if entry_kind == "_dyld_get_image_name":

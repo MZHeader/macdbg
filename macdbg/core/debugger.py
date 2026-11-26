@@ -158,6 +158,8 @@ class Debugger:
             self.entry_plan.arm()
         self.script_exec.payloads.apply_stop()
         self.script_exec.require_ready()
+        if self.analysis_cloak.enabled:
+            self.analysis_cloak.mask_pending_file_probes()
         clock = self.auto_clock
         if not clock.enabled:
             return action()
