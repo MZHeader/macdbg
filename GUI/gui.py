@@ -351,14 +351,15 @@ def _build_menu():
             MenuAction("Clear", lambda: post("trace_clear")),
             MenuAction("Filter Categories…", lambda: post("ui", {"action": "trace_filter"})),
             MenuSeparator(),
-            MenuAction("Trace Whole Fork Tree", lambda: post("fork_trace")),
+            MenuAction("Fork-tree tracing…", lambda: post("ui", {"action": "fork_setup"})),
         ]),
-        Menu("Defenses", [
-            MenuAction("Open Defenses Menu…", lambda: post("ui", {"action": "defenses"})),
-            MenuAction("Enable ALL Anti-Debug", lambda: post("defense", {"key": "all_anti"})),
+        Menu("Analysis", [
+            MenuAction("Analysis Setup…", lambda: post("ui", {"action": "defenses"})),
         ]),
         Menu("View", [
             MenuAction("CPU", lambda: post("ui", {"action":"view","view":"cpu"})),
+            MenuAction("Activity", lambda: post("ui", {"action":"view","view":"activity"})),
+            MenuAction("History", lambda: post("ui", {"action":"view","view":"history"})),
             MenuAction("Graph", lambda: post("ui", {"action":"view","view":"graph"})),
             MenuAction("Symbols", lambda: post("ui", {"action":"view","view":"symbols"})),
             MenuAction("Actions…", lambda: post("ui", {"action": "palette"})),

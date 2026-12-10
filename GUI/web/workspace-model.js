@@ -1,7 +1,58 @@
 (function (root) {
   'use strict';
-  const DEFAULT_KEYS = {run:'F9',step_in:'F7',step_over:'F8',step_out:'F6',toggle_bp:'F2',run_to:'F4',snap_pc:'F5',open:'F3',follow:'Enter',comment:';',back:'Alt+Left',forward:'Alt+Right',actions:'Mod+P',find:'Mod+F',goto:'Mod+G',console:'Mod+`',trace:'Mod+T',restart:'Mod+R',pause:'Mod+B',graph:'G',references:'X',defenses:'Mod+D',undo:'Mod+Z'};
+  const ACTION_INFO = {
+    trace_scope: ['Cycle API trace scope', 'Mod+Y'],
+    trace_clear: ['Clear API trace', 'Mod+K'],
+    time_machine: ['History / recorded instructions', ''],
+    record_instructions: ['Record instructions', ''],
+    assemble: ['Assemble at selection', ''],
+    environment: ['Signals, child processes and offline connectivity', ''],
+    run: ['Run / continue', 'F9'],
+    step_in: ['Step into', 'F7'],
+    step_over: ['Step over', 'F8'],
+    step_out: ['Step out', 'F6'],
+    pause: ['Pause target', 'Mod+B'],
+    restart: ['Restart target', 'Mod+R'],
+    open: ['Open target', 'F3'],
+    toggle_bp: ['Toggle breakpoint', 'F2'],
+    run_to: ['Run to selection', 'F4'],
+    follow: ['Follow selected operand', 'Enter'],
+    snap_pc: ['Return to current PC', 'F5'],
+    back: ['Previous code location', 'Alt+Left'],
+    forward: ['Next code location', 'Alt+Right'],
+    comment: ['Add / edit comment', ';'],
+    find: ['Find text / bytes in memory', 'Mod+F'],
+    goto: ['Go to address or symbol', 'Mod+G'],
+    trace: ['Toggle API Trace', 'Mod+T'],
+    defenses: ['Analysis Setup', 'Mod+D'],
+    graph: ['Graph selected function', 'G'],
+    references: ['Find references / callers', 'X'],
+    symbols: ['Search symbols', ''],
+    watchpoint: ['Break on write / memory access', ''],
+    breakpoint_editor: ['Add conditional breakpoint', ''],
+    snapshot: ['Snapshot selected buffer and strings', ''],
+    compare: ['Compare memory with snapshot', ''],
+    undo: ['Undo last UI edit', 'Mod+Z'],
+    console: ['Toggle LLDB console', 'Mod+`'],
+    lldb_palette: ['LLDB command palette', ''],
+    recent: ['Recent targets and launch profiles', ''],
+    settings: ['Workspace and shortcut settings', ''],
+    actions: ['Search application actions', 'Mod+P'],
+  };
+  const DEFAULT_KEYS = Object.fromEntries(Object.entries(ACTION_INFO)
+    .filter(([, definition]) => definition[1])
+    .map(([name, definition]) => [name, definition[1]]));
   const X64_KEYS = {...DEFAULT_KEYS,step_out:'Mod+F9'};
+  function bindings(saved = {}) {
+    const result = {...DEFAULT_KEYS,...saved};
+    const equivalents = binding => binding.startsWith('Mod+')
+      ? ['Meta+'+binding.slice(4),'Ctrl+'+binding.slice(4)] : [binding];
+    const claimed = new Set(Object.values(saved).flatMap(equivalents));
+    for (const [name, binding] of Object.entries(DEFAULT_KEYS)) {
+      if (!(name in saved) && equivalents(binding).some(key => claimed.has(key))) result[name] = '';
+    }
+    return result;
+  }
   function hex(bytes) { return bytes.map(b => b.toString(16).padStart(2,'0')).join(' '); }
   function parseHex(text) {
     const value = text.trim().replace(/^0x/i,'').replace(/\s/g,'');
@@ -55,7 +106,7 @@
     const actual=keyName(e);
     return actual===binding || (binding.includes('Mod+') && (actual===binding.replace('Mod+','Meta+') || actual===binding.replace('Mod+','Ctrl+')));
   }
-  const api={DEFAULT_KEYS,X64_KEYS,hex,parseHex,range,historyPush,typed,keyName,matches,encodeUtf16};
+  const api={bindings,ACTION_INFO,DEFAULT_KEYS,X64_KEYS,hex,parseHex,range,historyPush,typed,keyName,matches,encodeUtf16};
   if (typeof module!=='undefined' && module.exports) module.exports=api;
   else root.MacdbgWorkspaceModel=api;
 })(typeof window!=='undefined'?window:globalThis);

@@ -10,29 +10,28 @@
   <div id="app">
     <!-- Toolbar (the native window supplies the menu bar) -->
     <div class="toolbar">
-      <button class="tb" data-act="open" title="Open target (F3)"><svg viewBox="0 0 24 24"><path d="M4 5h6l2 2h8v11H4z"/></svg></button>
+      <button class="tb" data-act="open" title="Open target"><svg viewBox="0 0 24 24"><path d="M4 5h6l2 2h8v11H4z"/></svg></button>
       <button class="tb" data-act="attach" title="Attach to process"><svg viewBox="0 0 24 24"><path d="M13 3a4 4 0 0 0-4 4v6a2 2 0 0 0 4 0V7h2v6a4 4 0 0 1-8 0V7a6 6 0 0 1 12 0v8h-2V7a4 4 0 0 0-4-4z"/></svg></button>
       <span class="tb-sep"></span>
-      <button class="tb" data-act="restart" title="Restart (⌘R)"><svg viewBox="0 0 24 24"><path d="M12 5V2L7 6l5 4V7a5 5 0 1 1-5 5H5a7 7 0 1 0 7-7z"/></svg></button>
-      <button class="tb tb-run" data-act="cont" title="Continue (F9)"><svg viewBox="0 0 24 24"><path d="M7 5v14l11-7z"/></svg></button>
-      <button class="tb tb-pause" data-act="interrupt" title="Break / interrupt (⌘B)"><svg viewBox="0 0 24 24"><path d="M7 5h4v14H7zM13 5h4v14h-4z"/></svg></button>
+      <button class="tb" data-act="restart" title="Restart"><svg viewBox="0 0 24 24"><path d="M12 5V2L7 6l5 4V7a5 5 0 1 1-5 5H5a7 7 0 1 0 7-7z"/></svg></button>
+      <button class="tb tb-run" data-act="cont" title="Continue"><svg viewBox="0 0 24 24"><path d="M7 5v14l11-7z"/></svg></button>
+      <button class="tb tb-pause" data-act="interrupt" title="Break / interrupt"><svg viewBox="0 0 24 24"><path d="M7 5h4v14H7zM13 5h4v14h-4z"/></svg></button>
       <button class="tb tb-stop" data-act="stop" title="Kill process"><svg viewBox="0 0 24 24"><path d="M6 6h12v12H6z"/></svg></button>
       <span class="tb-sep"></span>
-      <button class="tb tb-step" data-act="step_in" title="Step into (F7)"><svg viewBox="0 0 24 24"><path d="M12 4v9m0 0l-4-4m4 4l4-4M6 19h12" fill="none" stroke="currentColor" stroke-width="2"/></svg><em>into</em></button>
-      <button class="tb tb-step" data-act="step_over" title="Step over (F8)"><svg viewBox="0 0 24 24"><path d="M6 8a6 5 0 0 1 12 0v3m0 0l-3-3m3 3l3-3M12 15v4" fill="none" stroke="currentColor" stroke-width="2"/></svg><em>over</em></button>
-      <button class="tb tb-step" data-act="step_out" title="Step out (F6)"><svg viewBox="0 0 24 24"><path d="M12 20v-9m0 0l-4 4m4-4l4 4M6 5h12" fill="none" stroke="currentColor" stroke-width="2"/></svg><em>out</em></button>
+      <button class="tb tb-step" data-act="step_in" title="Step into"><svg viewBox="0 0 24 24"><path d="M12 4v9m0 0l-4-4m4 4l4-4M6 19h12" fill="none" stroke="currentColor" stroke-width="2"/></svg><em>into</em></button>
+      <button class="tb tb-step" data-act="step_over" title="Step over"><svg viewBox="0 0 24 24"><path d="M6 8a6 5 0 0 1 12 0v3m0 0l-3-3m3 3l3-3M12 15v4" fill="none" stroke="currentColor" stroke-width="2"/></svg><em>over</em></button>
+      <button class="tb tb-step" data-act="step_out" title="Step out"><svg viewBox="0 0 24 24"><path d="M12 20v-9m0 0l-4 4m4-4l4 4M6 5h12" fill="none" stroke="currentColor" stroke-width="2"/></svg><em>out</em></button>
       <span class="tb-sep"></span>
-      <button class="tb" data-act="toggle_bp" title="Toggle breakpoint at the selected line / PC (F2)"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="6"/></svg></button>
-      <button class="tb" data-act="snap_pc" title="Snap disassembly to PC (F5)"><svg viewBox="0 0 24 24"><path d="M12 4l4 6h-3v6h-2v-6H8z"/></svg></button>
+      <button class="tb" data-act="toggle_bp" title="Toggle breakpoint at the selected line / PC"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="6"/></svg></button>
+      <button class="tb" data-act="snap_pc" title="Snap disassembly to PC"><svg viewBox="0 0 24 24"><path d="M12 4l4 6h-3v6h-2v-6H8z"/></svg></button>
       <span class="tb-sep"></span>
       <div class="tb-search">
         <svg viewBox="0 0 24 24"><path d="M10 4a6 6 0 1 0 3.5 10.9l4.3 4.3 1.4-1.4-4.3-4.3A6 6 0 0 0 10 4z"/></svg>
         <input id="goto" placeholder="Go to address / symbol / expression…  (⌘G)" spellcheck="false" autocomplete="off" />
       </div>
       <span class="tb-sep"></span>
-      <button class="tb tb-wide" data-act="defenses" title="Defenses menu (⌘D)"><svg viewBox="0 0 24 24"><path d="M12 2l8 3v6c0 5-3.4 8.5-8 11-4.6-2.5-8-6-8-11V5z"/></svg><em>Defenses</em></button>
-      <button class="tb tb-wide" id="tb-tracer" data-act="trace_toggle" title="Toggle tracer (⌘T)"><svg viewBox="0 0 24 24"><path d="M3 12h4l3 8 4-16 3 8h4" fill="none" stroke="currentColor" stroke-width="2"/></svg><em>API Trace <b id="tracer-state">off</b></em></button>
-      <button class="tb" id="tb-scope" data-act="trace_scope" title="Cycle trace scope (⌘Y)"><em class="mono" id="scope-label">balanced</em></button>
+      <button class="tb tb-wide" id="tb-tracer" data-act="trace_toggle" title="Toggle tracer"><svg viewBox="0 0 24 24"><path d="M3 12h4l3 8 4-16 3 8h4" fill="none" stroke="currentColor" stroke-width="2"/></svg><em>API Trace <b id="tracer-state">off</b></em></button>
+      <button class="tb" id="tb-scope" data-act="trace_scope" title="Cycle trace scope"><em class="mono" id="scope-label">balanced</em></button>
       <span class="tb-sep"></span>
       <div class="tb-target" title="current target">
         <span class="mono" id="menu-target">—</span>
@@ -42,28 +41,31 @@
 
     <div class="analysis-strip">
       <span id="stop-explanation">Open a target to begin</span>
-      <button class="mini hidden" id="continue-entry">Continue to entry</button>
-      <button class="mini" id="defense-summary" title="Inspect defense readiness">Defenses off</button>
+      <button class="mini hidden" id="pending-review">Review decision</button><button class="mini hidden" id="continue-entry">Continue to entry</button>
+      <button class="mini" id="defense-summary" title="Analysis Setup">Analysis Setup</button>
     </div>
 
-<div class="workspace-nav"><div class="tabstrip" id="bot-tabs"><div class="tab active" data-bottab="cpu">CPU</div><div class="tab" data-bottab="graph">Graph</div><div class="tab" data-bottab="symbols">Symbols</div><div class="tab" data-bottab="references">References</div>
-            <div class="tab" data-bottab="breakpoints">Breakpoints</div>
-            <div class="tab" data-bottab="callstack">Call Stack</div>
-            <div class="tab" data-bottab="threads">Threads</div>
-            <div class="tab" data-bottab="modules">Modules</div>
-            <div class="tab" data-bottab="strings">Strings</div>
-            <div class="tab" data-bottab="patches">Patches</div>
-            <div class="tab" data-bottab="analysis">Events</div>
-            <div class="tab" data-bottab="regions">Memory Map</div>
-            <div class="tab" data-bottab="trace">API Trace <span class="badge" id="trace-badge">0</span></div>
-            <div class="tab" data-bottab="history">Time Machine</div>
-            <div class="tab" data-bottab="environment">Environment</div>
-          </div><button class="mini" id="actions-button">Actions ⌘P</button><button class="mini" id="recent-button">Recent</button><button class="mini" id="settings-button">Settings</button></div>
-<div id="main"><div id="cpu-workspace"><div id="cpu-left"><section class="panel panel-disasm col-left" data-pane="disasm">
+<nav class="workspace-nav" aria-label="Workspace">
+      <div id="bot-tabs" class="tabstrip">
+        <button class="tab active" data-bottab="cpu">CPU</button>
+        <button class="tab" data-bottab="activity">Activity</button>
+        <button class="tab" data-bottab="history">History</button>
+      </div>
+      <details id="navigator"><summary>Navigator</summary><div class="navigator-list">
+        <button data-bottab="breakpoints">Breakpoints</button><button data-bottab="threads">Threads</button>
+        <button data-bottab="callstack">Call stack</button><button data-bottab="modules">Modules</button>
+        <button data-bottab="regions">Memory map</button><button data-bottab="strings">Strings</button>
+        <button data-bottab="patches">Patches</button><button data-bottab="environment">Environment</button>
+        <button data-bottab="trace">API Trace <span id="trace-badge">0</span></button>
+      </div></details>
+      <span id="current-tool"></span><span class="head-spacer"></span>
+      <button class="mini" id="actions-button">Actions</button><button class="mini" id="recent-button">Recent</button><button class="mini" id="settings-button">Settings</button>
+    </nav>
+    <div id="main"><div id="cpu-workspace"><div id="cpu-left"><section class="panel panel-disasm col-left" data-pane="disasm">
           <header class="panel-head">
             <span class="dot"></span> Disassembly
             <span class="head-sub mono" id="disasm-status"></span>
-            <span class="head-spacer"></span><button class="mini" id="nav-back" title="Previous location">←</button><button class="mini" id="nav-forward" title="Next location">→</button>
+            <span class="head-spacer"></span><button class="mini" data-bottab="graph">Graph</button><button class="mini" data-bottab="references">References</button><button class="mini" data-bottab="symbols">Symbols</button><button class="mini" id="nav-back" title="Previous location">←</button><button class="mini" id="nav-forward" title="Next location">→</button>
           </header>
           <div class="disasm scroll" id="disasm" tabindex="0"></div>
         <div id="instruction-info" class="instruction-info">Select an instruction for details.</div></section><div class="workspace-split horizontal" data-drag="top"></div><section class="panel panel-mem">
@@ -104,13 +106,19 @@
 <div id="tb-references" class="tool-browser hidden"><div class="view-toolbar"><input id="reference-address" placeholder="Address or symbol"/><select id="reference-module" aria-label="Module to scan"></select><button class="mini" id="find-references">Find references</button><button class="mini" id="reference-more">Scan next page</button></div><div id="reference-coverage" class="m-hint"></div><div class="scroll"><table class="grid" id="reference-table"></table></div></div>
 <div id="tb-graph" class="tool-browser hidden"><div class="view-toolbar"><button class="mini" id="graph-refresh">Graph selected function</button><button class="mini" id="graph-overview">Overview</button><label>Zoom <input id="graph-zoom" type="range" min="50" max="150" value="100"/></label><span id="graph-title"></span></div><div id="graph-coverage" class="m-hint"></div><div id="graph-scroll" class="scroll"><div id="graph-canvas"></div></div></div>
 
-            <div class="tool-browser hidden" id="tb-breakpoints" data-pane="breakpoints"><div class="view-toolbar"><button class="mini" id="new-breakpoint">Add breakpoint</button><button class="mini" id="new-watchpoint">Add memory watchpoint</button><span id="breakpoint-budget"></span></div><div class="scroll"><table class="grid" id="bp-table"></table><h4>Memory watchpoints</h4><table class="grid" id="wp-table"></table></div></div>
+            <div class="tool-browser hidden" id="tb-breakpoints" data-pane="breakpoints"><div class="view-toolbar"><button class="mini" id="new-breakpoint">Add breakpoint</button><button class="mini" id="new-watchpoint">Add memory watchpoint</button><label><input type="checkbox" id="bp-hardware"/> Use hardware by default</label><span id="breakpoint-budget"></span></div><div class="scroll"><table class="grid" id="bp-table"></table><h4>Memory watchpoints</h4><table class="grid" id="wp-table"></table></div></div>
             <div class="table-wrap scroll hidden" id="tb-callstack" data-pane="callstack"><table class="grid" id="cs-table"></table></div>
             <div class="table-wrap scroll hidden" id="tb-threads" data-pane="threads"><table class="grid" id="th-table"></table></div>
             <div class="table-wrap scroll hidden" id="tb-modules" data-pane="modules"><table class="grid" id="mod-table"></table></div>
             <div class="table-wrap scroll hidden" id="tb-strings" data-pane="strings"><table class="grid" id="str-table"></table></div>
             <div class="table-wrap scroll hidden" id="tb-patches" data-pane="patches"><table class="grid" id="patch-table"></table><h4>UI edit history</h4><table class="grid" id="edit-table"></table></div>
-            <div class="table-wrap scroll hidden" id="tb-analysis"><table class="grid" id="analysis-table"></table></div>
+            <section class="tool-browser hidden" id="tb-activity">
+              <div class="view-toolbar"><input id="activity-query" type="search" aria-label="Filter activity" placeholder="Filter activity by command, category, PID or thread"/>
+                <select id="activity-kind" aria-label="Activity outcome"><option value="">All outcomes</option></select>
+                <button class="mini" data-bottab="trace">Inspect API Trace</button></div><div class="activity-paging"><span id="activity-count"></span><button id="activity-newer" class="mini">Newer</button><button id="activity-older" class="mini">Older</button></div>
+              <div class="activity-layout"><div class="scroll"><table class="grid"><thead><tr><th>Time UTC</th><th>Outcome</th><th>Event</th></tr></thead><tbody id="activity-rows"></tbody></table></div>
+                <aside class="scroll" id="activity-detail" aria-label="Selected event"></aside></div>
+            </section>
             <div class="trace-wrap hidden" id="tb-regions">
               <div class="trace-toolbar"><button class="mini" id="refresh-regions">Refresh map</button><button class="mini" id="monitor-memory">Track executable changes</button><button class="mini" id="disarm-guard">Disarm execution guard</button></div>
               <div class="m-hint" id="memory-coverage">Select a region to inspect it. Execution guards temporarily remove execute permission.</div>
@@ -140,7 +148,7 @@
             <div class="completions hidden" id="completions"></div>
           </div>
         </section>
-    <!-- Priority keyboard-shortcut bar (x64dbg / Textual style) -->
+
     <div class="keybar" id="keybar"></div>
 
     <!-- Status bar -->
@@ -157,6 +165,6 @@
     <div id="ctxmenu" class="ctxmenu hidden"></div>
     <div id="modal-backdrop" class="modal-backdrop hidden"></div>
   </div>
-  <script src="workspace-model.js"></script><script src="advanced.js"></script><script src="workspace.js"></script><script src="app.js"></script>
+  <script src="workspace-model.js"></script><script src="advanced.js"></script><script src="workspace.js"></script><script src="setup.js"></script><script src="activity.js"></script><script src="app.js"></script>
 </body>
 </html>

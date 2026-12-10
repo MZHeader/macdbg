@@ -11,7 +11,7 @@
       let selectedOperand=null, selection=null, anchor=null, dragging=false, lastFollow=null, refreshTimer=null, pendingSnapshot=null, comparisonId=null, comparisonRequest=0;
       let symbols=[], symbolNext=0, references=[], referenceNext=0, graph=null, overview=false;
       const dumps=Array.from({length:4},()=>({addr:null,history:[],index:-1,data:null,request:0,scroll:0}));
-      const keys=()=>({...M.DEFAULT_KEYS,...(settings.shortcuts||{})});
+      const keys=()=>M.bindings(settings.shortcuts);
       const paused=()=>state && state.process_state==='stopped';
       const advanced=window.MacdbgAdvanced.create({...u,showView,paused,address:()=>address(),toast:text=>toast(text),dialog,button});
       const address=()=>u.selected()==null ? (state && (state.disasm_center==null?state.pc:state.disasm_center)) : u.selected();
@@ -44,26 +44,50 @@
         $('#console-toggle').textContent=settings.console_open?'Hide console':'Show console';
         u.setPins(settings.pinned_registers||['pc','sp','lr','x16']);
         $('#dump-format').value=(settings.dump_formats||['hex','hex','hex','hex'])[activeDump];
-        $$('.tb[data-act]').forEach(b=>{const key=keys()[b.dataset.act==='cont'?'run':b.dataset.act];if(key)b.title=b.title.replace(/\s*\([^)]*\)$/,'')+' ('+key.replace('Mod+','⌘/Ctrl+')+')';});
-        const shortNames={step_in:'Step in',step_over:'Step over',step_out:'Step out',run:'Run',pause:'Pause',toggle_bp:'Breakpoint',run_to:'Run to',snap_pc:'PC',actions:'Actions',console:'Console',undo:'Undo'};
-        const quick=['step_in','step_over','step_out','run','pause','toggle_bp','run_to','snap_pc','actions','console','undo'];
-        $('#keybar').innerHTML=quick.map(name=>{const a=ACTIONS.find(a=>a[0]===name);return `<span class="kb" data-quick="${name}"><span class="kb-key">${esc((keys()[name]||'').replace('Mod+','⌘'))}</span>${esc(shortNames[name])}</span>`;}).join('');
-        $$('[data-quick]').forEach(b=>b.onclick=()=>ACTIONS.find(a=>a[0]===b.dataset.quick)[2]());
+        const actions = new Map(ACTIONS.map(action => [action[0], action]));
+        const aliases = {cont:'run', interrupt:'pause', trace_toggle:'trace'};
+        const bindings = keys();
+        const shortcut = name => (bindings[name] || '').replace('Mod+', '⌘');
+        $$('[data-act]').forEach(control => {
+          const name = aliases[control.dataset.act] || control.dataset.act;
+          if (actions.has(name)) control.title = [actions.get(name)[1],shortcut(name)].filter(Boolean).join(' · ');
+        });
+        $('#cmd').placeholder = ['LLDB command','↑/↓ history','Tab complete',shortcut('actions') && shortcut('actions')+' actions'].filter(Boolean).join(' · ');
+        $('#actions-button').textContent = ['Actions',shortcut('actions')].filter(Boolean).join(' ');
+        $('#goto').placeholder = ['Go to address / symbol / expression…',shortcut('goto')].filter(Boolean).join('  ');
+        $('#defense-summary').title = ['Analysis Setup',shortcut('defenses')].filter(Boolean).join(' · ');
+        $('#keybar').classList.toggle('hidden',!settings.show_shortcuts);
+        const quick = ['step_in','step_over','step_out','run','pause','toggle_bp','run_to','snap_pc','actions','console','undo'];
+        $('#keybar').innerHTML = quick.filter(name => bindings[name]).map(name =>
+          `<button class="kb" data-quick="${name}"><span class="kb-key">${esc(shortcut(name))}</span>${esc(actions.get(name)[1])}</button>`).join('');
+        $$('[data-quick]').forEach(button => button.onclick = actions.get(button.dataset.quick)[2]);
         requestAnimationFrame(()=>u.recenter());
         decorateTables();
       }
       function showView(name) {
+        if (name === 'analysis') name = 'activity';
         view=name;
+        $('#navigator').open=false;
+        const destination = ['activity','trace'].includes(name) ? 'activity' : name === 'history' ? 'history' : 'cpu';
+        const label = document.querySelector('[data-bottab="'+name+'"]')?.textContent;
+        $('#current-tool').textContent = name === destination ? '' : (label || name);
+        if (name === 'regions') u.refreshRegions();
         $('#cpu-workspace').classList.toggle('hidden',name!=='cpu');
         $('#tool-workspace').classList.toggle('hidden',name==='cpu');
-        $$('#bot-tabs .tab').forEach(t=>t.classList.toggle('active',t.dataset.bottab===name));
+        $$('#bot-tabs .tab').forEach(tab=>{
+          const active=tab.dataset.bottab===destination;
+          tab.classList.toggle('active',active);
+          if(active) tab.setAttribute('aria-current','page'); else tab.removeAttribute('aria-current');
+        });
         $$('.tabbody > [id^="tb-"]').forEach(p=>p.classList.toggle('hidden',p.id!=='tb-'+name));
         if(name==='symbols') loadSymbols(false);
         if(name==='graph') loadGraph();
-        if(name==='references' && !$('#reference-address').value) $('#reference-address').value=hx(address());
+        if(name==='references' && state && !$('#reference-address').value) $('#reference-address').value=hx(address());
         if(name==='cpu') {renderDump();selectionInfo();}
         decorateTables();
         advanced.show(name);
+        if(name==='activity') u.refreshActivity();
+        if(name==='trace') u.rebuildTrace();
       }
       function setConsole(open) {settings.console_open=open;applySettings();saveSettings({console_open:open});if(open)$('#cmd').focus();}
       function paneForMemory(which) {return which==='memory'?0:Math.max(0,Number(which.replace('watch','')));}
@@ -200,6 +224,8 @@
         toast('Select a branch address or a live register operand to follow.');
       }
       function renderBreakpoints() {
+        $('#bp-hardware').checked=!!state?.trace_status?.defenses?.hw_bps;
+        $('#bp-hardware').disabled=!paused();
         const details=state && state.breakpoint_details;if(!details)return;
         const h=details.hardware||{};$('#breakpoint-budget').textContent=h.capacity?`Instruction hardware slots: ${h.used}/${h.capacity} · data watchpoints have a separate pool`:'';
         $('#bp-table').innerHTML='<thead><tr><th>ID</th><th>Type</th><th>Enabled</th><th>Hits</th><th>Location</th><th>Condition</th><th>Actions</th></tr></thead><tbody>'+details.rows.map(r=>`<tr data-bpid="${r.id}" data-addr="${r.locations.length?r.locations[0].addr:''}"><td>${r.id}</td><td>${esc(r.kind)}</td><td>${r.enabled?'✓':'—'}</td><td>${r.hits}</td><td>${esc(r.locations.map(l=>l.label).join(', ')||'Pending symbol')}</td><td>${esc(r.condition)}</td><td>${r.commands.length} command(s)${r.one_shot?' · one-shot':''}</td></tr>`).join('')+'</tbody>';
@@ -208,7 +234,7 @@
         $$('#wp-table [data-wpid]').forEach(row=>row.ondblclick=()=>editWatchpoint(details.watchpoints.find(w=>w.id===+row.dataset.wpid)));
       }
       function editBreakpoint(row=null) {
-        const r=row||{expression:hx(address()||0),kind:state&&state.trace_status.defenses.analysis_cloak?'hardware':'software',enabled:true,ignore:0,condition:'',commands:[]};
+        const r=row||{expression:hx(address()||0),kind:(state?.trace_status.defenses.analysis_cloak || state?.trace_status.defenses.hw_bps)?'hardware':'software',enabled:true,ignore:0,condition:'',commands:[]};
         const dlg=dialog(row?'Edit breakpoint #'+row.id:'Add breakpoint',`<div class="form-grid"><label class="wide">Address or symbol<input class="m-input" id="bp-expression" value="${esc(r.expression)}" ${row?'readonly':''}/></label><label>Type<select class="m-input" id="bp-kind"><option value="software">Software</option><option value="hardware">Hardware</option></select></label><label>Ignore first N hits<input class="m-input" id="bp-ignore" type="number" min="0" value="${r.ignore}"/></label><label class="wide">Condition<input class="m-input" id="bp-condition" value="${esc(r.condition)}" placeholder="$x0 == 0"/></label><label class="wide">Commands when hit<textarea class="m-input" id="bp-commands" placeholder="One LLDB command per line">${esc(r.commands.join('\n'))}</textarea></label><label><input type="checkbox" id="bp-enabled" ${r.enabled?'checked':''}/> Enabled</label><label><input type="checkbox" id="bp-once" ${r.one_shot?'checked':''}/> One-shot</label></div><p class="m-hint">${row?`Hit count: ${r.hits} · ${r.resolved} resolved location(s)`:'Symbols may remain pending until their module loads.'}</p>`);
         $('#bp-kind').value=r.kind;
         button(dlg.foot,'Save',async()=>{const result=await call('breakpoint_save',{id:r.id,expression:$('#bp-expression').value,kind:$('#bp-kind').value,ignore:+$('#bp-ignore').value,condition:$('#bp-condition').value,commands:$('#bp-commands').value.split('\n').filter(s=>s.trim()),enabled:$('#bp-enabled').checked,one_shot:$('#bp-once').checked});if(result)u.closeModal();else dlg.error('The breakpoint was not saved. See the error message for details.');},'btn primary');
@@ -277,16 +303,53 @@
         blocks.forEach(block=>{const p=positions.get(block.addr),current=block.instructions.some(i=>i.addr===pc);const notes=graph.edges.filter(e=>e.from===block.addr && (!positions.has(e.to)||e.source!=='decoded')).map(e=>(e.to==null?'unknown target':hx(e.to))+' · '+e.source);
           html+=`<section class="graph-node${current?' current':''}" style="left:${p.x}px;top:${p.y}px;height:${p.h}px"><header data-graph-follow="${block.addr}">${hx(block.addr)}${current?' · PC':''}${block.visits?' · '+block.visits+' recorded instruction visits':''}</header>${overview?'':`<div class="graph-code">${block.instructions.map(i=>`<div data-graph-follow="${i.addr}" class="${i.addr===pc?'current':''}">${esc(i.mn.padEnd(7)+' '+i.ops)}</div>`).join('')}</div>`}<div class="graph-edge-note">${esc(notes.join(' · '))}</div></section>`;
         });
-        graph.edges.forEach(edge=>{const a=positions.get(edge.from),b=positions.get(edge.to);if(!a||!b)return;const color=edge.source!=='decoded'?'#d9a4ff':edge.kind==='taken'?'#62d995':edge.kind==='fallthrough'?'#e0ab65':'#70b5ee';const x=a.x+a.w/2,ex=b.x+b.w/2,sy=a.y+a.h,ey=b.y;paths+=`<path d="M${x},${sy} C${x},${sy+25} ${ex},${ey-25} ${ex},${ey}" fill="none" stroke="${color}" stroke-width="${edge.active?4:2}" opacity="${edge.active===false ? 0.35 : 1}" ${edge.source!=='decoded'?'stroke-dasharray="5 4"':''} marker-end="url(#arrow)"/>`;});
+        graph.edges.forEach(edge=>{const a=positions.get(edge.from),b=positions.get(edge.to);if(!a||!b)return;const color=edge.source!=='decoded'?'var(--violet)':edge.kind==='taken'?'var(--g-taken)':edge.kind==='fallthrough'?'var(--g-not)':'var(--blue)';const x=a.x+a.w/2,ex=b.x+b.w/2,sy=a.y+a.h,ey=b.y;paths+=`<path d="M${x},${sy} C${x},${sy+25} ${ex},${ey-25} ${ex},${ey}" fill="none" stroke="${color}" stroke-width="${edge.active?4:2}" opacity="${edge.active===false ? 0.35 : 1}" ${edge.source!=='decoded'?'stroke-dasharray="5 4"':''} marker-end="url(#arrow)"/>`;});
         $('#graph-canvas').style.width=canvasWidth+'px';$('#graph-canvas').style.height=(y+20)+'px';$('#graph-canvas').innerHTML=`<svg width="${canvasWidth}" height="${y+20}"><defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8" fill="#9eacbd"/></marker></defs>${paths}</svg>`+html;
         $$('[data-graph-follow]').forEach(n=>n.ondblclick=()=>{showView('cpu');u.cmd('follow_disasm',{addr:n.dataset.graphFollow});});
       }
+      const handlers = {
+        trace_scope: ()=>u.cmd('trace_scope'),
+        trace_clear: ()=>u.cmd('trace_clear'),
+        time_machine: ()=>showView('history'),
+        record_instructions: ()=>advanced.startRecording(),
+        assemble: ()=>advanced.assemble(),
+        environment: ()=>showView('environment'),
+        run: ()=>u.doAct('cont'),
+        step_in: ()=>u.doAct('step_in'),
+        step_over: ()=>u.doAct('step_over'),
+        step_out: ()=>u.doAct('step_out'),
+        pause: ()=>u.cmd('interrupt'),
+        restart: ()=>u.cmd('restart'),
+        open: ()=>u.chooseTarget(),
+        toggle_bp: ()=>u.doAct('toggle_bp'),
+        run_to: ()=>u.doAct('run_to'),
+        follow: followOperand,
+        snap_pc: ()=>u.cmd('snap_pc'),
+        back: ()=>u.cmd('navigate_history',{direction:'back'}),
+        forward: ()=>u.cmd('navigate_history',{direction:'forward'}),
+        comment: ()=>u.editComment(address()),
+        find: ()=>u.findInMemory(),
+        goto: ()=>u.focusGoto(),
+        trace: ()=>u.cmd('trace_toggle'),
+        defenses: ()=>u.openDefenses(),
+        graph: ()=>showView('graph'),
+        references: ()=>openReferences(),
+        symbols: ()=>{showView('symbols');$('#symbol-search').focus();},
+        watchpoint: ()=>editWatchpoint(),
+        breakpoint_editor: ()=>editBreakpoint(),
+        snapshot: snapshot,
+        compare: ()=>compare(),
+        undo: undo,
+        console: ()=>setConsole(!settings.console_open),
+        lldb_palette: ()=>u.rawPalette(),
+        recent: ()=>openRecent(),
+        settings: ()=>openSettings(),
+        actions: ()=>openActions(),
+      };
       const ACTIONS=[
-        ['time_machine','Time Machine / instruction history',()=>showView('history')],['record_instructions','Record instructions',()=>advanced.startRecording()],['assemble','Assemble at selection',()=>advanced.assemble()],['environment','Signals, child processes and offline connectivity',()=>showView('environment')],
-        ['run','Run / continue',()=>u.doAct('cont')],['step_in','Step into',()=>u.doAct('step_in')],['step_over','Step over',()=>u.doAct('step_over')],['step_out','Step out',()=>u.doAct('step_out')],['pause','Pause target',()=>u.cmd('interrupt')],['restart','Restart target',()=>u.cmd('restart')],['open','Open target',()=>u.chooseTarget()],
-        ['toggle_bp','Toggle breakpoint',()=>u.doAct('toggle_bp')],['run_to','Run to selection',()=>u.doAct('run_to')],['follow','Follow selected operand',followOperand],['snap_pc','Return to current PC',()=>u.cmd('snap_pc')],['back','Previous code location',()=>u.cmd('navigate_history',{direction:'back'})],['forward','Next code location',()=>u.cmd('navigate_history',{direction:'forward'})],['comment','Add / edit comment',()=>u.editComment(address())],
-        ['find','Find text / bytes in memory',()=>u.findInMemory()],['goto','Go to address or symbol',()=>u.focusGoto()],['trace','Toggle API Trace',()=>u.cmd('trace_toggle')],['defenses','Configure defenses',()=>u.openDefenses()],['graph','Graph selected function',()=>showView('graph')],['references','Find references / callers',()=>openReferences()],['symbols','Search symbols',()=>{showView('symbols');$('#symbol-search').focus();}],
-        ['watchpoint','Break on write / memory access',()=>editWatchpoint()],['breakpoint_editor','Add conditional breakpoint',()=>editBreakpoint()],['snapshot','Snapshot selected buffer and strings',snapshot],['compare','Compare memory with snapshot',()=>compare()],['undo','Undo last UI edit',undo],['console','Toggle LLDB console',()=>setConsole(!settings.console_open)],['lldb_palette','LLDB command palette',()=>u.rawPalette()],['recent','Recent targets and launch profiles',()=>openRecent()],['settings','Workspace and shortcut settings',()=>openSettings()],['actions','Search application actions',()=>openActions()]
+        ...['cpu','activity','threads','callstack','modules','patches','regions','strings','breakpoints','trace'].map(name => [
+          'view_'+name,'Open '+({regions:'memory map',callstack:'call stack',trace:'API Trace',cpu:'CPU'}[name] || name),()=>showView(name)]),
+        ...Object.entries(M.ACTION_INFO).map(([name,[label]])=>[name,label,handlers[name]])
       ];
       function openActions() {
         const dlg=dialog('Application actions','<input class="m-input" id="action-search" placeholder="Try: break on write, snapshot, callers…"/><div id="action-list"></div>');let items=Array.from(ACTIONS),index=0;
@@ -296,10 +359,10 @@
         draw();$('#action-search').focus();
       }
       function openSettings() {
-        const dlg=dialog('Workspace settings',`<div class="form-grid"><label>Font size<input class="m-input" type="number" min="10" max="22" id="pref-font" value="${settings.font_size||13}"/></label><label>Console height<input class="m-input" id="pref-console-height" type="number" min="90" max="600" value="${settings.console_height||180}"/></label><label>Shortcut profile<select class="m-input" id="pref-profile"><option value="custom">Current/custom</option><option value="mac">Mac defaults</option><option value="x64">x64dbg-style</option></select></label></div><p class="m-hint">Click a shortcut field and press the desired key combination. Backspace clears a binding; Escape cancels the dialog. Layout and preferences survive app restarts.</p><div class="shortcut-grid">${ACTIONS.filter(a=>a[0] in M.DEFAULT_KEYS).map(a=>`<label>${esc(a[1])}</label><input class="m-input key-binding" readonly data-binding="${a[0]}" value="${esc(keys()[a[0]])}"/>`).join('')}</div>`);
+        const dlg=dialog('Workspace settings',`<div class="form-grid"><label>Font size<input class="m-input" type="number" min="10" max="22" id="pref-font" value="${settings.font_size||13}"/></label><label>Console height<input class="m-input" id="pref-console-height" type="number" min="90" max="600" value="${settings.console_height||180}"/></label><label><input type="checkbox" id="pref-keybar" ${settings.show_shortcuts?'checked':''}/> Show shortcut strip</label><label>Shortcut profile<select class="m-input" id="pref-profile"><option value="custom">Current/custom</option><option value="mac">Mac defaults</option><option value="x64">x64dbg-style</option></select></label></div><p class="m-hint">Click a shortcut field and press the desired key combination. Backspace clears a binding; Escape cancels the dialog. Layout and preferences survive app restarts.</p><div class="shortcut-grid">${ACTIONS.filter(a=>a[0] in M.DEFAULT_KEYS).map(a=>`<label>${esc(a[1])}</label><input class="m-input key-binding" readonly data-binding="${a[0]}" value="${esc(keys()[a[0]])}"/>`).join('')}</div>`);
         $$('.key-binding').forEach(input=>input.onkeydown=e=>{if(e.key==='Escape')return;e.preventDefault();e.stopPropagation();if(['Shift','Control','Meta','Alt'].includes(e.key))return;input.value=e.key==='Backspace'?'':M.keyName(e);});
         $('#pref-profile').onchange=()=>{const profile=$('#pref-profile').value==='x64'?M.X64_KEYS:M.DEFAULT_KEYS;$$('.key-binding').forEach(input=>input.value=profile[input.dataset.binding]);};
-        button(dlg.foot,'Save',async()=>{const shortcuts={},used=new Set();for(const input of $$('.key-binding')){const expanded=input.value.includes('Mod+')?[input.value.replace('Mod+','Meta+'),input.value.replace('Mod+','Ctrl+')]:[input.value];if(input.value && expanded.some(k=>used.has(k))){dlg.error('Two actions use '+input.value+'. Choose distinct shortcuts.');return;}if(input.value)expanded.forEach(k=>used.add(k));shortcuts[input.dataset.binding]=input.value;}await saveSettings({font_size:+$('#pref-font').value,console_height:+$('#pref-console-height').value,shortcuts});u.closeModal();},'btn primary');
+        button(dlg.foot,'Save',async()=>{const shortcuts={},used=new Set();for(const input of $$('.key-binding')){const expanded=input.value.includes('Mod+')?[input.value.replace('Mod+','Meta+'),input.value.replace('Mod+','Ctrl+')]:[input.value];if(input.value && expanded.some(k=>used.has(k))){dlg.error('Two actions use '+input.value+'. Choose distinct shortcuts.');return;}if(input.value)expanded.forEach(k=>used.add(k));shortcuts[input.dataset.binding]=input.value;}await saveSettings({show_shortcuts:$('#pref-keybar').checked,font_size:+$('#pref-font').value,console_height:+$('#pref-console-height').value,shortcuts});u.closeModal();},'btn primary');
         button(dlg.foot,'Reset layout',()=>saveSettings({left_percent:65,top_percent:60,console_height:180,font_size:13,columns:{}}));
       }
       async function openRecent() {
@@ -342,6 +405,9 @@
         const graphLimit=document.createElement('select');graphLimit.id='graph-limit';graphLimit.setAttribute('aria-label','Graph instruction budget');graphLimit.innerHTML='<option value="1024">1,024 instructions</option><option value="4096">4,096 instructions</option><option value="16384">16,384 instructions</option>';$('#graph-refresh').after(graphLimit);graphLimit.onchange=()=>loadGraph();
         button($('#graph-refresh').parentElement,'Next graph range',()=>loadGraph(true),'mini').id='graph-more';
         $('#console-toggle').onclick=()=>setConsole(!settings.console_open);
+        document.addEventListener('click', e => {if(!e.target.closest('#navigator')) $('#navigator').open=false;});
+        $('#navigator').onkeydown=e=>{if(e.key==='Escape'){e.preventDefault();$('#navigator').open=false;$('#navigator summary').focus();}};
+        $('#bp-hardware').onchange=()=>u.cmd('defense',{key:'hw_bps',enabled:$('#bp-hardware').checked});
         $('#actions-button').onclick=openActions;$('#recent-button').onclick=openRecent;$('#settings-button').onclick=openSettings;
         $('#dump-format').onchange=()=>{selection=null;anchor=null;const formats=(settings.dump_formats||['hex','hex','hex','hex']).slice();formats[activeDump]=$('#dump-format').value;saveSettings({dump_formats:formats});renderDump();};
         $('#dump-back').onclick=()=>dumpHistory(-1);$('#dump-forward').onclick=()=>dumpHistory(1);
@@ -371,16 +437,17 @@
         }
         if(pendingSnapshot && (state.memory_analysis.snapshots||[]).some(s=>s.id===pendingSnapshot)){$('#memory-baseline').value=String(pendingSnapshot);pendingSnapshot=null;}
         ['#dump-edit','#snapshot-memory'].forEach(id=>$(id).disabled=!paused());
+        $('#bp-hardware').disabled=!paused();
         renderHistory();decorateTables();
         advanced.onState(next);
       }
-      async function mount(){advanced.mount();wire();const data=await call('preferences');if(data){settings=data.settings;recent=data.recent;launches=data.launches;applySettings();}showView('cpu');if(u.state())onState(u.state());}
+      async function mount(){advanced.mount();wire();applySettings();const data=await call('preferences');if(data){settings=data.settings;recent=data.recent;launches=data.launches;applySettings();}showView('cpu');if(u.state())onState(u.state());}
       return {copySelection,mount,onState,showView,selectDump,followMemory,selected,operand,followOperand,handleKey,openActions,openSettings,openRecent,editBreakpoint,editWatchpoint,editSelection,compare,toast,
         editRegisterValue:(name,value)=>call('edit_register',{name,value}),references:openReferences,editMemoryAt:(addr,kind)=>{if(!selection||addr<selection.addr||addr>=selection.addr+selection.size)chooseByte(addr);return editSelection(kind==='ascii'?'ascii':'hex');},
         pinChanged:pins=>saveSettings({pinned_registers:pins}),
-        saveLaunch:async item=>{const name=await u.promptDialog({title:'Save launch profile',value:item.path.split('/').pop()});if(name){await call('save_launch',{...item,name});u.openLaunch(item.path,item);toast('Launch profile saved.');}},
-        running:()=>{if(state)state={...state,process_state:'running'};advanced.running();['#dump-edit','#snapshot-memory','#undo-edit','#compare-memory'].forEach(id=>$(id).disabled=true);$('#dump-selection').textContent='Last captured bytes — target running';infoRequest++;stackRequest++;comparisonRequest++;dumps.forEach(d=>d.request++);},
-        shortcut:name=>keys()[name]||''};
+        saveLaunch:async item=>{const name=await u.promptDialog({title:'Save launch profile',value:item.path.split('/').pop()});if(name && await call('save_launch',{...item,name})){u.openLaunch(item.path,item);toast('Launch profile saved.');}},
+        running:()=>{if(state)state={...state,process_state:'running'};advanced.running();['#dump-edit','#snapshot-memory','#undo-edit','#compare-memory','#bp-hardware'].forEach(id=>$(id).disabled=true);$('#dump-selection').textContent='Last captured bytes — target running';infoRequest++;stackRequest++;comparisonRequest++;dumps.forEach(d=>d.request++);},
+        shortcut:name=>(keys()[name]||'').replace('Mod+','⌘')};
     }
   };
 })();

@@ -44,6 +44,11 @@
 
   // ---- global state --------------------------------------------------------
   let workspace = null;
+  let activity = null;
+  let pendingPrompt = null;
+  function refreshActivity() {
+    activity?.update(traceRows, lastState?.analysis_events?.hits || []);
+  }
   let lastState = null;
   let selDisasm = null;   // address of the single-clicked disassembly line
   let traceRows = [];
@@ -75,6 +80,13 @@
         consoleSequence = m.id || consoleSequence;
         appendConsole(m.text, m.error); break;
       case 'console_snapshot': m.rows.forEach(dispatch); break;
+      case 'analysis_event': {
+        const log = lastState?.analysis_events, r = m.record;
+        if (log && r.epoch === log.epoch && r.n > log.total) {
+          log.total=r.n; log.hits=log.hits.concat(r).slice(-500); refreshActivity();
+        }
+        break;
+      }
       case 'trace': addTrace(m); break;
       case 'trace_snapshot':
         traceEpoch = m.epoch; traceTotal = m.total;
@@ -98,6 +110,8 @@
     if (lastState && lastState.process_id !== st.process_id) selDisasm = null;
     else if (st.disasm_center != null && (!lastState || st.disasm_center !== lastState.disasm_center)) selDisasm=st.disasm_center;
     else if (lastState && (lastState.stop_id !== st.stop_id || (lastState.disasm_center != null && st.disasm_center == null))) selDisasm=null;
+    if (!st.pending_decision || lastState?.process_id !== st.process_id) pendingPrompt = null;
+    $('#pending-review').classList.toggle('hidden', !st.pending_decision);
     lastState = st;
     renderDisasm(st);
     renderRegs(st);
@@ -118,16 +132,25 @@
     const kind = st.process_state === 'stopped' ? 'paused' : (st.process_state || 'none');
     setStatus(kind, st.pc, st.modules);
     if (st.before_initializers) $('#st-msg').textContent = 'paused before initializers — configure defenses, then Continue';
-    if (kind === 'exited') $('#st-msg').textContent = 'process exited · code ' + st.exit_code + ' · ⌘R to restart';
+    if (kind === 'exited') $('#st-msg').textContent = 'process exited · code ' + st.exit_code + (workspace?.shortcut('restart') ? ' · '+workspace.shortcut('restart')+' to restart' : '');
     // Snapshots identify the live target, including after Open/Attach changes.
     const mt = $('#menu-target');
     if (st.modules && st.modules.length)
       mt.textContent = String(st.modules[0][0] || '').split('/').pop() || '—';
-    if (defensesOpen) rebuildDefenses();
+    setup.refresh();
     if (workspace) workspace.onState(st);
   }
 
-  function onRunning() { if (workspace) workspace.running(); $('#stop-explanation').textContent = 'Running — displayed registers are from the last stop'; setStatus('running', lastState && lastState.pc, lastState && lastState.modules); }
+  function onRunning() {
+    if (lastState) lastState={...lastState,process_state:'running',pending_decision:null};
+    pendingPrompt = null;
+    $('#pending-review').classList.add('hidden');
+    workspace?.running();
+    $('#stop-explanation').textContent = 'Running — displayed registers are from the last stop';
+    setup.refresh();
+    refreshActivity();
+    setStatus('running', lastState?.pc, lastState?.modules);
+  }
   function onMeta(m) { $('#menu-target').textContent = m.target ? m.target.split('/').pop() : (m.attach ? 'pid ' + m.attach : '—'); }
 
   function setStatus(kind, pc, modules) {
@@ -178,7 +201,7 @@
     if (!target) target = el.querySelector('.drow.is-pc');
     if (target) target.scrollIntoView({ block: 'center' });
     $('#disasm-status').textContent = st.disasm_center != null
-      ? 'browsing ' + hx(st.disasm_center) + ' · F5 to snap to PC'
+      ? 'browsing ' + hx(st.disasm_center) + (workspace?.shortcut('snap_pc') ? ' · '+workspace.shortcut('snap_pc')+' to snap to PC' : '')
       : (selDisasm != null ? 'selected ' + hx(selDisasm) : '');
   }
 
@@ -286,7 +309,7 @@
         + `<td class="c-addr">${esc(r[1])}</td><td class="c-sym">${esc(r[2])}</td>`
         + `<td class="c-cmds">${r[3] || ''}</td><td class="c-cond">${esc(r[4])}</td>`
         + `<td class="${r[5] ? 'c-en-on' : 'c-en-off'}">${r[5] ? '✓' : '×'}</td></tr>`).join(''),
-      'no breakpoints — F2 at PC, or double-click a disasm line');
+      'No breakpoints. Use the instruction gutter to add one.');
   }
   function renderCallstack(rows) {
     tbl('cs-table', ['#', 'pc', 'function', 'module'],
@@ -494,6 +517,9 @@
     if (stick) $('#trace-scroll').scrollTop = $('#trace-scroll').scrollHeight;
   }
   function rebuildTrace() {
+    refreshActivity();
+    $('#trace-badge').textContent = String(traceTotal);
+    if ($('#tb-trace').classList.contains('hidden')) return;
     const query = ($('#trace-search').value || '').toLowerCase();
     const filtered = traceRows.filter(m => traceFilter[m.cat] !== false &&
       (!query || traceSearchText(m).includes(query)));
@@ -588,28 +614,38 @@
   }
 
   function openLaunch(path, preset = null) {
+    const selectedSetup = preset?.setup || (preset ? [] : nextSetup);
     const modal = el('div', 'modal modal-launch');
     modal.innerHTML = '<div class="m-head">Launch target</div><div class="m-body">'
       + '<p class="mono">' + esc(path) + '</p>'
       + '<label>Arguments<input class="m-input" id="launch-args" placeholder="Arguments, with quotes for spaces" /></label>'
       + '<label>First stop<select class="m-input" id="launch-stop"><option value="loader">Before initializers</option><option value="entry">Main entry point</option></select></label>'
-      + '<label>Initial defenses<select class="m-input" id="launch-profile"><option value="manual">Choose manually at the first stop</option><option value="intercept">Defeat ptrace and prompt on execution</option></select></label>'
+      + '<label>Launch profile<select class="m-input" id="launch-profile"><option value="manual">Manual settings</option><option value="intercept">Defeat ptrace and prompt on execution</option></select></label>'
       + '<p class="m-hint">Before initializers lets you arm early hooks before startup code runs. Main entry runs initializers first. Analysis cloak and automatic clocks require the main entry stop.</p></div>';
     const foot = el('div', 'm-foot');
     const cancel = el('button', 'btn', 'Cancel'); cancel.onclick = closeModal;
+    const values = () => ({path,args_text:$('#launch-args').value,stop_at:$('#launch-stop').value,profile:$('#launch-profile').value,setup:selectedSetup});
+    const configure = el('button','btn','Analysis Setup…'+(selectedSetup.length?' ('+selectedSetup.length+')':''));
+    configure.onclick=()=>{
+      const draft=values();
+      setup.open({draft:selectedSetup,stop:draft.stop_at,finish:keys=>openLaunch(path,{...draft,setup:keys}),cancel:()=>openLaunch(path,draft)});
+    };
     const launch = el('button', 'btn primary', 'Launch');
     launch.onclick = () => {
-      const args = { path, args_text: $('#launch-args').value, stop_at: $('#launch-stop').value, profile: $('#launch-profile').value };
+      const args = values();
+      if(args.stop_at==='loader' && args.setup.includes('all_anti')) {workspace.toast('Choose main entry or remove the visibility preset.');return;}
+      nextSetup=[];
       closeModal(); cmd('open_target', args);
     };
     const save = el('button','btn','Save profile');
-    save.onclick = () => workspace && workspace.saveLaunch({path,args_text:$('#launch-args').value,stop_at:$('#launch-stop').value,profile:$('#launch-profile').value});
-    foot.append(cancel, save, launch); modal.appendChild(foot);
+    save.onclick = () => workspace && workspace.saveLaunch(values());
+    foot.append(cancel, configure, save, launch); modal.appendChild(foot);
     openModal(modal, e => { if (e.key === 'Escape') closeModal(); });
+    $('#launch-stop').value=nextStop;
     if (preset) { $('#launch-args').value=preset.args_text||''; $('#launch-stop').value=preset.stop_at||'loader'; $('#launch-profile').value=preset.profile||'manual'; }
   }
   async function findInMemory() {
-    const v = await promptDialog({ title: 'Find in Memory', placeholder: 'ASCII text, 0x… hex, or "all:" to scan libraries', hint: 'Empty + ⌘F cycles to the next hit.' });
+    const v = await promptDialog({ title: 'Find in Memory', placeholder: 'ASCII text, 0x… hex, or "all:" to scan libraries', hint: 'Submit an empty search to cycle to the next hit.' });
     if (v !== null) cmd('search', { text: v });
   }
 
@@ -620,7 +656,10 @@
     $$('.tb[data-act]').forEach(b => b.onclick = () => doAct(b.dataset.act));
 
     $$('#mem-tabs .tab').forEach(t => t.onclick = () => selectMemTab(t.dataset.memtab));
-    $$('#bot-tabs .tab').forEach(t => t.onclick = () => selectBottomTab(t.dataset.bottab));
+    $$('[data-bottab]').forEach(t => t.onclick = () => {
+      if (t.dataset.bottab === 'references') workspace.references();
+      else selectBottomTab(t.dataset.bottab);
+    });
 
     // goto (browse disasm) — numeric => follow_disasm, else lldb symbol lookup
     $('#goto').addEventListener('keydown', e => {
@@ -665,7 +704,7 @@
     wireRowActivate();
     wireSplitters();
     wirePaneFocus();
-    renderKeybar();
+
   }
 
   // Highlight whichever workspace pane was last clicked. CSS can only do this
@@ -782,7 +821,7 @@
   function showCtx(x, y, items, header) {
     let html = header ? `<div class="cx-header">${esc(header)}</div>` : '';
     items.forEach((it, i) => {
-      if (workspace && it.action) it.key=workspace.shortcut(it.action);
+      if (workspace && it.action) it.key=workspace.shortcut(it.action).replace('Mod+','⌘');
       if (it.sep) html += '<div class="cx-sep"></div>';
       else if (it.section) html += `<div class="cx-section">${esc(it.section)}</div>`;
       else html += `<div class="cx-item${it.danger ? ' danger' : ''}" data-i="${i}">`
@@ -811,8 +850,8 @@
       selectDisasm(addr);
       return [
         { label: 'Follow operand in Disassembly', fn: () => cmd('follow_disasm', { addr: oa }) },
-        { label: 'Find references to selection', key:'X', fn: () => workspace && workspace.references(addr) },
-        { label: 'Graph this function', key:'G', fn: () => workspace && workspace.showView('graph') },
+        { label: 'Find references to selection', action:'references', fn: () => workspace && workspace.references(addr) },
+        { label: 'Graph this function', action:'graph', fn: () => workspace && workspace.showView('graph') },
         { label: 'Follow operand in Memory', fn: () => followMem(oa) },
         { sep: 1 },
         { label: 'Toggle breakpoint here', action: 'toggle_bp', fn: () => cmd('toggle_bp', { addr: addr }) },
@@ -1102,98 +1141,13 @@
     });
   }
 
-  // ---- defenses toggle dialog ---------------------------------------------
-  let defensesOpen = false;
-  const DEF_SECTIONS = [
-    ['Recommended', [
-      ['analysis_cloak', 'Analysis cloak', 'environment · parent · VM files and hardware · images · text integrity'],
-      ['auto_clock', 'Hide debugger pauses', 'automatic OS clocks and ARM counters · enable at entry']
-    ]],
-    ['Advanced / individual defenses', [
-      ['all_anti', 'Enable ALL anti-debug bypasses', 'ptrace · sysctl · csops · mach · parent · sigtrap · direct-syscall'],
-      ['anti_timing', 'Timing rules', 'configured decisions only · hardware breakpoints · ARM64'],
-      ['deny_attach', 'Defeat PT_DENY_ATTACH', 'libc ptrace hook + inline svc #0x80 scan'],
-      ['mach', 'Cloak Mach exception ports', 'report none — look unattached'],
-      ['flag_scrubs', 'Scrub debugger flags', 'P_TRACED (sysctl) + CS_DEBUGGED (csops)'],
-      ['parent', 'Cloak parent identity', 'scrub debugger name from KERN_PROC'],
-      ['sigtrap', 'Forward self-trap to SIGTRAP handler', 'brk #0 → target’s handler']
-    ]],
-    ['Breakpoints', [
-      ['hw_bps', 'Hardware breakpoints for your BPs', 'no __TEXT patch'],
-      ['tracer_hw', 'Hardware breakpoints for the tracer', 'set before enabling the tracer']
-    ]],
-    ['Forks', [
-      ['fork_identity', 'Fork intercept: fake fork/vfork→0 & setsid', 'run the child path in-process'],
-      ['fork_interactive', 'Prompt on each fork', 'stay in parent vs enter child'],
-      ['fork_trace', 'Trace the whole fork tree', 'DYLD interpose — relaunches the target']
-    ]],
-    ['Exec', [
-      ['exec_sandbox', 'Intercept exec & scripts', 'process launches + AppleScript / OSA execution'],
-      ['exec_interactive', 'Prompt on execution', 'Allow / Fake / Block / Dump']
-    ]]
-  ];
+  let setup;
+  let nextSetup = [];
+  let nextStop = 'loader';
   function openDefenses() {
-    defensesOpen = true;
-    const m = el('div', 'modal');
-    m.innerHTML = '<div class="m-head">Defenses <span class="m-sub">anti-anti-debug bypasses — click to toggle</span></div>';
-    const body = el('div', 'm-body'); body.id = 'def-body'; m.appendChild(body);
-    const foot = el('div', 'm-foot'); const close = el('button', 'btn', 'Close');
-    const timing = el('button', 'btn', 'Configure timing rules');
-    timing.onclick = () => { defensesOpen = false; openTimingRules(); };
-    const identity = el('button', 'btn', 'Machine identity'); identity.onclick = openIdentityProfile; foot.appendChild(identity);
-    foot.appendChild(timing);
-    close.onclick = () => { defensesOpen = false; closeModal(); }; foot.appendChild(close); m.appendChild(foot);
-    openModal(m, e => { if (e.key === 'Escape') { defensesOpen = false; closeModal(); } });
-    rebuildDefenses();
-  }
-  function rebuildDefenses() {
-    const body = $('#def-body'); if (!body) return;
-    const st = (lastState && lastState.trace_status && lastState.trace_status.defenses) || {};
-    let html = '';
-    for (const [title, rows] of DEF_SECTIONS) {
-      html += `<div class="toggle-section">${esc(title)}</div><div class="toggle-list">`;
-      for (const [key, label, sub] of rows) {
-        const queued = !!(lastState && (lastState.queued_defenses || []).includes(key));
-        const on = !!st[key];
-        const unsafe = on && ((key === 'analysis_cloak' && st.analysis_cloak_safe === false)
-          || (key === 'auto_clock' && (st.auto_clock_safe === false
-            || (st.auto_clock_status || {}).counter_coverage_complete === false))
-          || (key === 'anti_timing' && st.anti_timing_safe === false));
-        let detail = queued ? 'Queued — activates at the main entry stop' : sub;
-        if (key === 'auto_clock') {
-          const clock = st.auto_clock_status || {};
-          detail = clock.error || (queued ? 'Queued — activates at the main entry stop' : on ? 'main executable · ' + (clock.apis || []).length + ' APIs · '
-            + (clock.counter_armed || 0) + '/' + (clock.counter_sites || 0) + ' counters · '
-            + ((clock.paused_ns || 0) / 1e9).toFixed(2) + 's paused'
-            + ((clock.coverage_notes || []).length ? ' · partial coverage: ' + clock.coverage_notes.join('; ') : '') : sub);
-        }
-        if (key === 'anti_timing') {
-          detail = st.anti_timing_error || ((st.timing_rules || []).length + ' configured · '
-            + Object.values(st.timing_hits || {}).reduce((a, b) => a + b, 0) + ' hits');
-        }
-        if (key === 'analysis_cloak' && on) {
-          detail = unsafe
-            ? 'unsafe · ' + (st.analysis_cloak_error || 'integrity validation failed')
-            : 'ready · ' + (+st.analysis_cloak_resolved || 0) + ' resolved · '
-              + (+st.analysis_cloak_deferred || 0) + ' deferred';
-        }
-        if (key === 'all_anti' && st.all_anti_requested && !on) detail = 'Partially armed — click to disable the requested group';
-        const coverage = (st.coverage || {})[key];
-        if (coverage) detail += ' · ' + coverage.state + ' (' + coverage.resolved + '/' + coverage.requested + ' hooks)';
-        if ((st.hits || {})[key]) detail += ' · ' + st.hits[key] + ' interventions';
-        if ((st.failures || {})[key]) detail = 'Failed · ' + st.failures[key];
-        html += `<div class="toggle-row${on ? ' on' : ''}${unsafe ? ' unsafe' : ''}" data-key="${key}"><div class="tg-box"></div>`
-          + `<div class="tg-text"><b>${esc(label)}</b><span>${esc(detail)}</span></div></div>`;
-      }
-      html += '</div>';
-    }
-    body.innerHTML = html;
-    body.querySelectorAll('.toggle-row').forEach(r => r.onclick = async () => {
-      const key = r.dataset.key;
-      r.classList.add('pending'); r.style.pointerEvents = 'none';
-      if (key === 'fork_trace') await cmd('fork_trace'); else await cmd('defense', { key: key });
-      rebuildDefenses();
-    });
+    if (!lastState?.has_process || ['exited','detached'].includes(lastState.process_state)) {
+      setup.open({draft:nextSetup,stop:nextStop,chooseStop:true,finish:(keys,stop)=>{nextSetup=keys;nextStop=stop; workspace.toast('Analysis Setup saved for the next launch.');}});
+    } else setup.open();
   }
 
   // ---- exec / fork decision dialogs (from `prompt` events) -----------------
@@ -1243,6 +1197,18 @@
   }
 
   function onPrompt(m) {
+    pendingPrompt = m;
+    $('#pending-review').classList.remove('hidden');
+    const inspect = () => {
+      closeModal();
+      if (m.caller) cmd('follow_disasm',{addr:m.caller});
+      else workspace.showView('cpu');
+    };
+    const inspectButton = () => {
+      const button = el('button','btn',m.caller ? 'Inspect caller' : 'Inspect CPU');
+      button.onclick = inspect;
+      return button;
+    };
     if (m.kind === 'exec') {
       const osa = /^OSA/.test(m.name || '');
       const dlg = el('div', osa ? 'modal modal-script' : 'modal');
@@ -1262,23 +1228,25 @@
         + (m.caller ? `<div class="m-hint">caller @ ${hx(m.caller)}</div>` : '') + '</div>';
       const foot = el('div', 'm-foot');
       const mk = (lbl, dec, cls) => { const b = el('button', 'btn ' + (cls || ''), lbl); b.onclick = () => { cmd('decide_exec', { decision: dec, token: m.token }); if (dec !== 'dump') closeModal(); }; return b; };
+      foot.appendChild(inspectButton());
       foot.appendChild(mk('Block', 'block', 'danger'));
       foot.appendChild(mk(osa ? 'Dump content + raw' : 'Dump payload', 'dump'));
       foot.appendChild(mk(osa ? 'Fake success (empty result)' : 'Fake success', 'fake'));
       foot.appendChild(mk('Allow (run)', 'allow', 'primary'));
       dlg.appendChild(foot);
-      openModal(dlg, e => { if (e.key === 'Escape') { cmd('decide_exec', { decision: 'block', token: m.token }); closeModal(); } }, true);
+      openModal(dlg, e => { if (e.key === 'Escape') { e.preventDefault(); closeModal(); } }, true);
     } else if (m.kind === 'fork') {
       const dlg = el('div', 'modal');
       dlg.innerHTML = `<div class="m-head">fork intercepted <span class="m-sub">${esc(m.name)}</span></div>`
         + `<div class="m-body">Follow the parent (real fork, child runs untraced) or enter the child path in-process?`
         + (m.caller ? `<div class="m-hint">caller @ ${hx(m.caller)}</div>` : '') + '</div>';
       const foot = el('div', 'm-foot');
-      const mk = (lbl, dec, cls) => { const b = el('button', 'btn ' + (cls || ''), lbl); b.onclick = () => { cmd('decide_fork', { decision: dec }); closeModal(); }; return b; };
+      const mk = (lbl, dec, cls) => { const b = el('button', 'btn ' + (cls || ''), lbl); b.onclick = () => { cmd('decide_fork', { decision: dec, token:m.token }); closeModal(); }; return b; };
+      foot.appendChild(inspectButton());
       foot.appendChild(mk('Stay in parent', 'parent'));
       foot.appendChild(mk('Enter child', 'child', 'primary'));
       dlg.appendChild(foot);
-      openModal(dlg, e => { if (e.key === 'Escape') e.preventDefault(); }, true);
+      openModal(dlg, e => { if (e.key === 'Escape') { e.preventDefault(); closeModal(); } }, true);
     }
   }
 
@@ -1367,27 +1335,11 @@
   }
 
   // ===========================================================================
-  //  priority keyboard-shortcut bar (bottom, x64dbg / Textual style)
-  // ===========================================================================
-  const KEYBAR = [
-    ['F7', 'Step In', () => cmd('step_in')], ['F8', 'Step Over', () => cmd('step_over')],
-    ['F6', 'Step Out', () => cmd('step_out')], ['F9', 'Run', () => cmd('cont')],
-    ['⌘B', 'Break', () => cmd('interrupt')], ['F2', 'Breakpoint', () => doAct('toggle_bp')],
-    ['F5', 'Snap PC', () => cmd('snap_pc')], ['⌘G', 'Goto', focusGoto], ['⌘F', 'Find', findInMemory],
-    ['⌘T', 'Tracer', () => cmd('trace_toggle')], ['⌘Y', 'Scope', () => cmd('trace_scope')],
-    ['⌘D', 'Defenses', openDefenses], ['⌘P', 'Palette', openPalette], ['⌘R', 'Restart', () => cmd('restart')]
-  ];
-  function renderKeybar() {
-    const bar = $('#keybar');
-    bar.innerHTML = KEYBAR.map((k, i) => `<span class="kb" data-i="${i}"><span class="kb-key">${esc(k[0])}</span>${esc(k[1])}</span>`).join('');
-    bar.querySelectorAll('.kb').forEach(elm => elm.onclick = () => KEYBAR[+elm.dataset.i][2]());
-  }
-
-  // ===========================================================================
   //  ui action relay (native menu → dialog)
   // ===========================================================================
   function handleUiAction(action, message = {}) {
     if (workspace && action === 'view') return workspace.showView(message.view);
+    if (action === 'fork_setup') return setup.open({section:'Processes'});
     if (action === 'lldb_palette') return openLLDBPalette();
     if (action === 'launch') return openLaunch(message.path);
     if (action === 'open') return chooseTarget();
@@ -1403,7 +1355,6 @@
     if (!ctx.classList.contains('hidden')) { closeCtx(); return true; }
     return false;
   }
-  const FKEYS = { F2: 'toggle_bp', F5: 'snap_pc', F6: 'step_out', F7: 'step_in', F8: 'step_over', F9: 'cont', F3: 'open' };
   function wireKeys() {
     document.addEventListener('keydown', e => {
       // ⌘/Ctrl+C copies the current text selection (the native Edit menu is off)
@@ -1415,13 +1366,7 @@
       }
       if (modalKeyHandler) { modalKeyHandler(e); return; }
       if (e.key === 'Escape') { if (closeTopLayer()) { e.preventDefault(); return; } }
-      if (workspace) { if (workspace.handleKey(e)) { e.preventDefault(); } return; }
-      if (FKEYS[e.key]) { e.preventDefault(); doAct(FKEYS[e.key]); return; }
-      if (e.ctrlKey || e.metaKey) {
-        const map = { g: focusGoto, f: findInMemory, t: () => cmd('trace_toggle'), y: () => cmd('trace_scope'), k: () => cmd('trace_clear'), d: openDefenses, b: () => cmd('interrupt'), r: () => cmd('restart'), p: openPalette };
-        const fn = map[e.key.toLowerCase()];
-        if (fn) { e.preventDefault(); fn(); }
-      }
+      if (workspace?.handleKey(e)) e.preventDefault();
     });
   }
 
@@ -1454,21 +1399,9 @@
     $('#continue-entry').classList.toggle('hidden', !st.before_initializers);
     $('#nav-back').disabled = !(st.navigation || {}).back;
     $('#nav-forward').disabled = !(st.navigation || {}).forward;
-    const d = (st.trace_status || {}).defenses || {};
-    const names = ['analysis_cloak','auto_clock','deny_attach','mach','flag_scrubs','parent','sigtrap','exec_sandbox'];
-    const active = names.filter(name => d[name]);
-    const failed = Object.keys(d.failures || {}).length > 0 || ['analysis_cloak','auto_clock','anti_timing'].some(name => d[name] && d[name+'_safe'] === false);
-    const queued = (st.queued_defenses || []).length;
-    $('#defense-summary').textContent = 'Defenses: '+active.length+' active'+(queued ? ' · '+queued+' queued':'')+(failed ? ' · ATTENTION':Object.values(d.coverage || {}).some(c => c.state !== 'ready') ? ' · partial coverage':'');
-    $('#defense-summary').classList.toggle('c-red',failed);
-    const records = (st.analysis_events || {}).hits || [];
-    $('#analysis-table').innerHTML = '<thead><tr><th>Time</th><th>Kind</th><th>Thread</th><th>Event</th></tr></thead><tbody>'
-      + records.slice().reverse().map(r => `<tr data-event="${r.n}"><td>${esc((r.timestamp || '').slice(11,23))}</td><td>${esc(r.category)}</td><td>${esc(r.tid || '')}</td><td>${esc(r.call)}</td></tr>`).join('')+'</tbody>';
-    $$('#analysis-table tr[data-event]').forEach(row => row.onclick = () => {
-      const record = records.find(r => r.n === +row.dataset.event);
-      const dialog = analysisDialog(record.call,traceText('pre','mono trace-content',JSON.stringify(record,null,2)));
-      if (record.pc) { const follow = el('button','btn primary','Follow in disassembly'); follow.onclick = () => { cmd('follow_disasm',{addr:record.pc}); closeModal(); }; dialog.foot.prepend(follow); }
-    });
+    $('#defense-summary').textContent = st.has_process && !['detached','exited'].includes(st.process_state)
+      ? 'Analysis Setup · '+window.MacdbgSetup.readiness(st) : 'Analysis Setup';
+    refreshActivity();
     const memory = st.memory_analysis || {};
     $('#monitor-memory').textContent = memory.enabled ? 'Stop tracking changes' : 'Track executable changes';
     $('#disarm-guard').disabled = !memory.guard;
@@ -1530,7 +1463,7 @@
     dialog.foot.prepend(save);
   }
   function openIdentityProfile() {
-    defensesOpen = false;
+
     const profile = (lastState || {}).identity_profile || {};
     const content = el('div','');
     content.innerHTML = '<p class="m-hint">Preserve identity keeps the real model, CPU, UUID and serial for hardware-bound licensing. Debugger/environment concealment remains available. Spoof mode uses the same UUID across supported sysctl and IOKit queries.</p>'
@@ -1552,7 +1485,7 @@
     $('#memory-width').onchange = () => cmd('view_options',{memory_width:+$('#memory-width').value});
     $('#snapshot-memory').onclick = snapshotMemory; $('#compare-memory').onclick = compareMemory;
     $('#refresh-regions').onclick = refreshRegions;
-    $('[data-bottab="regions"]').addEventListener('click',refreshRegions);
+    $('#pending-review').onclick = () => { if (pendingPrompt) onPrompt(pendingPrompt); };
     $('#monitor-memory').onclick = async () => { await analysis('memory_monitor',{enabled:!(lastState.memory_analysis || {}).enabled}); await refreshRegions(); };
     $('#disarm-guard').onclick = async () => { await analysis('execution_guard',{enabled:false}); await refreshRegions(); };
     $('#configure-trace').onclick = openTraceConfiguration;
@@ -1560,12 +1493,21 @@
 
   // ---- boot ----------------------------------------------------------------
   function boot() {
+    setup = window.MacdbgSetup.create({cmd,open:openModal,close:closeModal,state:()=>lastState,
+      identity:openIdentityProfile,timing:openTimingRules,target:()=>$('#menu-target').textContent});
+    const canFollow = pid => lastState?.process_state === 'stopped' && (!pid || Number(pid) === lastState.process_id);
+    activity = window.MacdbgActivity({esc, canFollow, inspectTrace:openTraceDetails, follow:(addr,pid) => {
+      if (!canFollow(pid)) {
+        workspace.toast('Pause the recorded process to inspect this address.'); return;
+      }
+      cmd('follow_disasm',{addr});
+    }});
     wireChrome();
     wireKeys();
     wireAnalysis();
     workspace = window.MacdbgWorkspace.create({cmd,cmdSync,copy,esc,hx,analysis,analysisDialog,promptDialog,closeModal,
       state:()=>lastState,selected:()=>selDisasm,select:selectDisasm,doAct,editComment,findInMemory,focusGoto,
-      openDefenses,chooseTarget,openLaunch,rawPalette:openLLDBPalette,
+      openDefenses,chooseTarget,openLaunch,refreshActivity,refreshRegions,rebuildTrace,rawPalette:openLLDBPalette,
       recenter:()=>{const row=$('#disasm .drow[data-addr="'+(selDisasm==null?(lastState&&lastState.pc):selDisasm)+'"]');if(row&&row.offsetParent!==null)row.scrollIntoView({block:'center'});},
       setPins:pins=>{pinnedRegisters=pins;if(lastState)renderRegs(lastState);}});
     workspace.mount();

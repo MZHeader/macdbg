@@ -45,6 +45,12 @@ class GuiStopEventIntegrationTests(unittest.TestCase):
                 engine.command('decide_exec', {'decision': 'block', 'token': token})
                 result = self.collect_until(events, lambda e: e.get('text', '').startswith('process exited with code'))
                 self.assertIn('code 0', result[-1]['text'])
+                block = next(e['record'] for e in result if e.get('t') == 'analysis_event'
+                             and e['record']['outcome'] == 'Blocked')
+                self.assertEqual(block['decision_id'], token)
+                self.assertEqual(block['dump_path'], dumped[-1]['dump_path'])
+                self.assertEqual(block['content_path'], dumped[-1]['content_path'])
+                self.assertGreater(block['tid'], 0)
                 self.assertFalse(marker.exists())
             finally:
                 engine.shutdown()

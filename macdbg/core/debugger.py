@@ -111,6 +111,22 @@ class Debugger:
             recorder.event(category, message, details)
         return self.analysis_events.append(category, message, **details)
 
+    def process_call_context(self, thread):
+        """Capture stop identity before an interception changes the frame or resumes."""
+        context = {'pid': self.process.GetProcessID(), 'tid': thread.GetThreadID(),
+                   'pc': thread.GetFrameAtIndex(0).GetPC()}
+        executable = self.target.GetExecutable()
+        for index in range(1, thread.GetNumFrames()):
+            frame = thread.GetFrameAtIndex(index)
+            if not frame.IsValid():
+                break
+            module = frame.GetModule()
+            if module.IsValid() and module.GetFileSpec() == executable:
+                context['caller'] = frame.GetPC()
+                context['caller_module'] = executable.GetFilename()
+                break
+        return context
+
     def record_visible_stop(self):
         if not self.process or self.process.GetState() != lldb.eStateStopped:
             return
@@ -2035,8 +2051,11 @@ class Debugger:
             return None
         frame = thread.GetFrameAtIndex(0)
         fname = frame.GetFunctionName() or "fork"
+        context = self.process_call_context(thread)
         ret = lldb.SBCommandReturnObject()
         self.ci.HandleCommand("thread return 0", ret, False)
+        if ret.Succeeded():
+            self.record_event('PROCESS', fname, outcome='Simulated', decision='Automatic child path', **context)
         self.cont()
         return "identity: {}() returned 0, parent takes child code path".format(fname)
 
@@ -2291,7 +2310,14 @@ class Debugger:
         dumped = self.autodump_large_exec(bp_id)
         if dumped:
             note = " — full payload ({} B) → {}".format(dumped[1], dumped[0])
+        context = self.process_call_context(self.process.GetSelectedThread())
+        if dumped:
+            context['dump_path'] = dumped[0]
+            if name in OSA_CALLS:
+                context.update(self.script_exec.pending['dump'])
+        command = self._exec_preview(cap)
         self.resolve_exec("block", name)
+        self.record_event('PROCESS', name, command=command, decision='Automatic block', outcome='Blocked', **context)
         return 'blocked {}("{}") — returned {}{}'.format(
             name, self._exec_preview(cap)[:120], -128 if name in OSA_CALLS else -1, note)
 

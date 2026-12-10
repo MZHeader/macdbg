@@ -33,9 +33,11 @@ class WorkspaceUnitTests(unittest.TestCase):
     def test_preferences_and_launches_survive_a_new_server_instance(self):
         with tempfile.TemporaryDirectory(prefix='md-ui-prefs-',dir='/private/tmp') as directory:
             first = Preferences(directory)
-            first.update({'font_size':16,'left_percent':70,'shortcuts':{'run_to':'F4'}})
-            first.remember({'path':'/tmp/benign fixture','args_text':'"two words"','name':'Local fixture'},preset=True)
+            first.update({'show_shortcuts':True,'font_size':16,'left_percent':70,'shortcuts':{'run_to':'F4'}})
+            first.remember({'path':'/tmp/benign fixture','args_text':'"two words"','name':'Local fixture','setup':['exec_sandbox','exec_interactive']},preset=True)
             second = Preferences(directory)
+            self.assertTrue(second.data['settings']['show_shortcuts'])
+            self.assertEqual(second.data['launches'][0]['setup'],['exec_sandbox','exec_interactive'])
             self.assertEqual(second.data['settings']['font_size'],16)
             self.assertEqual(second.data['settings']['shortcuts']['run_to'],'F4')
             self.assertEqual(second.data['launches'][0]['args_text'],'"two words"')

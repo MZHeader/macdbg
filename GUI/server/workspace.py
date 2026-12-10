@@ -18,8 +18,24 @@ from macdbg.core.code_navigation import CodeNavigation
 
 
 DEFAULTS = {'font_size':13, 'left_percent':65, 'top_percent':60, 'console_height':180,
-            'console_open':False, 'shortcuts':{}, 'columns':{},
+            'console_open':False, 'show_shortcuts':False, 'shortcuts':{}, 'columns':{},
             'pinned_registers':['pc','sp','lr','x16'], 'dump_formats':['hex']*4}
+
+
+LAUNCH_CONTROLS = ('deny_attach', 'mach', 'flag_scrubs', 'parent', 'sigtrap',
+                   'exec_sandbox', 'exec_interactive', 'fork_identity', 'fork_interactive',
+                   'analysis_cloak', 'auto_clock', 'all_anti')
+
+
+def launch_controls(controls, stop):
+    if not isinstance(controls, list) or any(key not in LAUNCH_CONTROLS for key in controls):
+        raise ValueError('Unknown analysis setup control')
+    if 'all_anti' in controls and stop != 'entry':
+        raise ValueError('Select main entry to apply the debugger visibility preset')
+    for prompt, intercept in [('exec_interactive', 'exec_sandbox'), ('fork_interactive', 'fork_identity')]:
+        if prompt in controls and intercept not in controls:
+            raise ValueError('A prompt requires its interception control')
+    return [key for key in LAUNCH_CONTROLS if key in controls]
 
 
 class Preferences:
@@ -45,7 +61,8 @@ class Preferences:
         stop,profile = item.get('stop_at','loader'),item.get('profile','manual')
         if stop not in ('entry','loader') or profile not in ('manual','intercept'):
             raise ValueError('Invalid launch mode')
-        return {'path':path,'args_text':args,'stop_at':stop,'profile':profile,'name':str(item.get('name',Path(path).name))[:100]}
+        return {'path':path,'args_text':args,'stop_at':stop,'profile':profile,
+                'setup':launch_controls(item.get('setup',[]),stop),'name':str(item.get('name',Path(path).name))[:100]}
 
     @staticmethod
     def validate(patch):

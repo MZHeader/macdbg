@@ -27,7 +27,7 @@ from macdbg.core.tracer import Tracer
 from macdbg.core.trace_log import TraceLog
 
 from . import snapshot
-from .workspace import Workspace
+from .workspace import Workspace, launch_controls
 
 
 def _parse_bytes(s: str) -> Optional[bytes]:
@@ -80,6 +80,7 @@ class Engine:
         self._last_stop_event_key = None
         self._pending_exec = None   # (name, cmd, bp_id)
         self._pending_exec_token = None
+        self._decision_context = {}
         self._pending_fork = None   # (name,)
         self.dbg.pending_decision = lambda: ("exec" if self._pending_exec else
                                             "fork" if self._pending_fork else None)
@@ -224,7 +225,8 @@ class Engine:
             restored = self.dbg.restore_stored_breakpoints()
             import shlex
             self.workspace.preferences.remember({'path':program,'args_text':shlex.join(args),
-                'stop_at':self.dbg.launch_stop,'profile':getattr(self,'_launch_profile','manual')})
+                'stop_at':self.dbg.launch_stop,'profile':getattr(self,'_launch_profile','manual'),
+                'setup':getattr(self,'_launch_setup',[])})
             self._console("launched {}".format(program))
             if self.dbg.state:
                 self._console("[state] sha={}… ({} bp, {} comment, {} bookmark, "
@@ -239,6 +241,7 @@ class Engine:
                 if st == lldb.eStateStopped:
                     stage = "[loader] stopped before initializers" if self.dbg.is_stopped_before_initializers() else "[entry] stopped at entry"
                     self._console("{} {:#x}".format(stage, self.dbg.pc() or 0))
+                    self._apply_launch_setup()
                     self._emit_state()
                     # Scanning the whole binary's string sections can take a beat
                     # on a large target; defer it so it never gates the first
@@ -278,7 +281,27 @@ class Engine:
         if self._pending_exec is not None:
             self._emit_exec_prompt()
         elif self._pending_fork is not None:
-            self._emit({'t': 'prompt', 'kind': 'fork', 'name': self._pending_fork[0]})
+            self._emit_fork_prompt()
+
+    def _decision_stop(self, thread, bp_id):
+        self._decision_context = self.dbg.process_call_context(thread)
+        self._decision_context['decision_id'] = '{}:{}:{}:{}:{}'.format(
+            self._decision_context['pid'], self.dbg.process.GetStopID(), thread.GetThreadID(),
+            self._decision_context['pc'], bp_id)
+
+    def _record_decision(self, name, outcome, **details):
+        try:
+            row = self.dbg.record_event('PROCESS', name, **self._decision_context,
+                                        outcome=outcome, **details)
+            if row:
+                self._emit({'t': 'analysis_event', 'record': row})
+        except OSError as error:
+            self._console('Could not write the decision to Activity: ' + str(error), error=True)
+
+    def _emit_fork_prompt(self):
+        context = self._decision_context
+        self._emit({'t': 'prompt', 'kind': 'fork', 'name': self._pending_fork[0],
+                    'caller': context.get('caller'), 'token': context.get('decision_id')})
 
     def _emit_exec_prompt(self, **details):
         if self._pending_exec is None:
@@ -286,7 +309,7 @@ class Engine:
         name, command, _bid = self._pending_exec
         script_details = (self.dbg.script_exec.prompt_details() if name.startswith('OSA') else {})
         self._emit({'t': 'prompt', 'kind': 'exec', 'name': name, 'cmd': command,
-                    'token': self._pending_exec_token, **script_details, **details})
+                    'token': self._pending_exec_token, 'caller': self._decision_context.get('caller'), **script_details, **details})
 
     def unsubscribe(self, q) -> None:
         with self._subs_lock:
@@ -608,20 +631,6 @@ class Engine:
             i += 2
         return ids
 
-    def _exec_caller_site(self) -> Optional[int]:
-        thread = self.dbg._thread()
-        if thread is None or not self.dbg.target:
-            return None
-        exec_name = self.dbg.target.GetExecutable().GetFilename() or ""
-        for i in range(1, thread.GetNumFrames()):
-            fr = thread.GetFrameAtIndex(i)
-            if not fr.IsValid():
-                break
-            m = fr.GetModule()
-            if m.IsValid() and (m.GetFileSpec().GetFilename() or "") == exec_name:
-                return fr.GetPC()
-        return None
-
     def _handle_anti_debug_hit(self) -> bool:
         p = self.dbg.process
         if not p or not p.IsValid():
@@ -653,24 +662,23 @@ class Engine:
                 peeked = self.dbg.peek_exec_hit(exec_bp)
                 if peeked is not None:
                     name, cmd = peeked
-                    caller = self._exec_caller_site()
                     self._pending_exec = (name, cmd, exec_bp)
-                    self._pending_exec_token = '{}:{}:{}:{}:{}'.format(
-                        p.GetProcessID(), p.GetStopID(), thread.GetThreadID(),
-                        thread.GetFrameAtIndex(0).GetPC(), exec_bp)
-                    self._emit_state(disasm_center=caller)
-                    self._emit_exec_prompt(caller=caller)
+                    self._decision_stop(thread, exec_bp)
+                    self._pending_exec_token = self._decision_context['decision_id']
+                    self._record_decision(name, 'Observed', command=cmd, decision='Pending')
+                    self._emit_state(disasm_center=self._decision_context.get('caller'))
+                    self._emit_exec_prompt()
                     return True
         if self.dbg.fork_interactive and self.dbg.fork_bp_ids:
             fork_bp = next((b for b in bp_ids if b in self.dbg.fork_bp_ids), None)
             if fork_bp is not None:
                 name = self.dbg.peek_fork_hit(fork_bp)
                 if name is not None:
-                    caller = self._exec_caller_site()
                     self._pending_fork = (name,)
-                    self._emit_state(disasm_center=caller)
-                    self._emit({"t": "prompt", "kind": "fork", "name": name,
-                                "caller": caller})
+                    self._decision_stop(thread, fork_bp)
+                    self._record_decision(name, 'Observed', decision='Pending')
+                    self._emit_state(disasm_center=self._decision_context.get('caller'))
+                    self._emit_fork_prompt()
                     return True
         from macdbg.core.session_controller import handle_defenses
         outcome = handle_defenses(self.dbg, self._console)
@@ -1250,20 +1258,38 @@ class Engine:
     # -- defenses
     def _c_defense(self, a):
         key = a.get("key", "")
+        self._set_defense(key, a.get('enabled'))
+        self._emit_state()
+
+    def _set_defense(self, key, enabled=None):
+        if enabled is not None:
+            if not isinstance(enabled, bool):
+                raise ValueError('Expected an enabled boolean')
+            if not self.dbg.process or self.dbg.process.GetState() != lldb.eStateStopped:
+                raise ValueError('Pause the target to change Analysis Setup')
+            states = self._defense_states()
+            current = states.get('all_anti_requested' if key == 'all_anti' else key, False)
+            if key in ('analysis_cloak', 'auto_clock') and self.dbg.is_stopped_before_initializers():
+                current = key in self.dbg.entry_plan.queued
+            parent = {'exec_interactive':'exec_sandbox', 'fork_interactive':'fork_identity'}.get(key)
+            if enabled and parent and not states[parent]:
+                raise ValueError('Enable interception before its prompt policy')
+            if enabled == current:
+                return
+            if enabled and key == 'all_anti' and not self.dbg.is_stopped_at_entry_point():
+                raise ValueError('Apply the debugger visibility preset at main entry')
         self._active_defense_key = key
         if not hasattr(self, '_defense_failures'):
             self._defense_failures = {}
         self._defense_failures.pop(key,None)
         if key in ('analysis_cloak','auto_clock') and self.dbg.is_stopped_before_initializers():
             self.dbg.entry_plan.queue(key,key not in self.dbg.entry_plan.queued)
-            self._emit_state()
             return
         fn = self._DEFENSE_TOGGLES.get(key)
         if fn is None:
             self._console("[anti-debug] unknown toggle {!r}".format(key), error=True)
             return
         fn(self)
-        self._emit_state()
 
     def _refresh_after_defense(self, msgs):
         for m in msgs:
@@ -1316,27 +1342,35 @@ class Engine:
         )
         return ok
 
+    def _preset_components(self):
+        d = self.dbg
+        return {
+            'anti_ptrace': bool(d.anti_ptrace_bp_id), 'anti_mach_ports': bool(d.anti_mach_bp_id),
+            'anti_sysctl': bool(getattr(d, '_scrub_ptraced', d.anti_sysctl_bp_id)),
+            'anti_csops': bool(d.anti_csops_bp_id), 'anti_parent': bool(d._scrub_parent),
+            'anti_sigtrap': bool(d.anti_sigtrap_on), 'analysis_cloak': d.analysis_cloak.enabled,
+            'direct_syscall_scan': bool(getattr(d, 'direct_syscall_requested', False) or d.direct_syscall_bp_ids),
+        }
+
     def _t_all_anti(self):
         d = self.dbg
-        on = getattr(self,'_all_anti_requested',False) or bool(d.analysis_cloak.enabled
-                  and d.anti_ptrace_bp_id and (getattr(d, "direct_syscall_requested", False) or d.direct_syscall_bp_ids) and d.anti_mach_bp_id
-                  and d.anti_sysctl_bp_id and d.anti_csops_bp_id
-                  and d._scrub_parent and d.anti_sigtrap_on)
-        if on:
+        components = self._preset_components()
+        if getattr(self, '_all_anti_requested', False):
+            prior = self._preset_prior
+            # Restore the configuration that existed when the preset was applied.
+            # A converted direct scan must be recreated after releasing integrity mode.
+            restore_scan = ('direct_syscall_scan' in prior and 'analysis_cloak' not in prior)
+            for name in reversed(components):
+                if components[name] and (name not in prior or (name == 'direct_syscall_scan' and restore_scan)):
+                    if not self._refresh_after_single_defense(getattr(d, 'disable_' + name)()):
+                        return
+            if restore_scan and not self._refresh_after_single_defense(d.enable_direct_syscall_scan()):
+                return
             self._all_anti_requested = False
-            # Reverse the enable order: remove target-text hardware sites while
-            # integrity mode is still active, then release the cloak, followed
-            # by its independently owned constituent defenses.
-            self._refresh_after_single_defense(
-                d.disable_direct_syscall_scan())
-            self._refresh_after_analysis_cloak(d.disable_analysis_cloak())
-            seq = [d.disable_anti_sigtrap, d.disable_anti_parent,
-                   d.disable_anti_csops,
-                   d.disable_anti_sysctl, d.disable_anti_mach_ports,
-                   d.disable_anti_ptrace]
-            self._refresh_after_defense([f() for f in seq])
+            self._preset_prior = set()
             return
 
+        self._preset_prior = {name for name, active in components.items() if active}
         # A scan armed before integrity mode uses software breakpoints in the
         # executable's __text. Remove it now and recreate it only after the
         # cloak is active so core selects hardware breakpoints.
@@ -1374,7 +1408,7 @@ class Engine:
 
     def _t_flag_scrubs(self):
         d = self.dbg
-        if d.anti_sysctl_bp_id or d.anti_csops_bp_id:
+        if getattr(d, "_scrub_ptraced", d.anti_sysctl_bp_id) or d.anti_csops_bp_id:
             self._refresh_after_defense([d.disable_anti_sysctl(), d.disable_anti_csops()])
         else:
             self._refresh_after_defense([d.enable_anti_sysctl(), d.enable_anti_csops()])
@@ -1439,6 +1473,8 @@ class Engine:
             'failures':dict(getattr(self,'_defense_failures',{})),
             'hits':dict(getattr(d,'defense_hits',{})),
             'coverage':self._defense_coverage(),
+            'preset_prior': sorted(getattr(self, '_preset_prior', ())),
+            'cloak_owned': sorted(getattr(d.analysis_cloak, '_owned_existing', ())),
             'all_anti_requested':getattr(self,'_all_anti_requested',False),
             "auto_clock_safe": automatic["safe"],
             "auto_clock_error": automatic["error"],
@@ -1463,7 +1499,7 @@ class Engine:
             "analysis_cloak_error": None if cloak_safe else cloak_error,
             "deny_attach": bool(d.anti_ptrace_bp_id) or bool(getattr(d,'direct_syscall_requested',False)) or bool(d.direct_syscall_bp_ids),
             "mach": bool(d.anti_mach_bp_id),
-            "flag_scrubs": bool(d.anti_sysctl_bp_id) or bool(d.anti_csops_bp_id),
+            "flag_scrubs": bool(getattr(d, "_scrub_ptraced", d.anti_sysctl_bp_id) or d.anti_csops_bp_id),
             "parent": bool(d._scrub_parent),
             "sigtrap": bool(d.anti_sigtrap_on),
             "hw_bps": bool(d.hw_breakpoints),
@@ -1482,7 +1518,8 @@ class Engine:
             return {}
         groups = {
             'deny_attach':([d.anti_ptrace_bp_id] + list(d.direct_syscall_bp_ids or [])),
-            'mach':[d.anti_mach_bp_id], 'flag_scrubs':[d.anti_sysctl_bp_id,d.anti_csops_bp_id],
+            'mach':[d.anti_mach_bp_id], 'flag_scrubs':[d.anti_sysctl_bp_id if getattr(d,'_scrub_ptraced',d.anti_sysctl_bp_id) else None,
+                                                            d.anti_csops_bp_id],
             'parent':[d.anti_sysctl_bp_id] if d._scrub_parent else [],
             'exec_sandbox':list(d.exec_bp_ids or {}),
         }
@@ -1547,6 +1584,13 @@ class Engine:
         return {"path": saved["path"], "count": saved["total"]}
 
     def _c_fork_trace(self, a):
+        if 'pid' in a:
+            p = self.dbg.process
+            if (not p or not p.IsValid() or p.GetProcessID() != a['pid'] or
+                    p.GetState() != lldb.eStateStopped or self._pending_exec or self._pending_fork):
+                raise ValueError('The target changed. Review the current run before relaunching.')
+            if self.dbg.interpose_enabled == a.get('enabled'):
+                return
         if self.dbg.analysis_cloak.enabled:
             self._console(
                 "analysis cloak is incompatible with fork-tree tracing in v1",
@@ -1582,6 +1626,10 @@ class Engine:
                     if content_path:
                         message = 'Readable content: {}. Original bytes: {}'.format(content_path, dumped[0])
                 self._console('[exec sandbox] ' + message)
+                self._decision_context['dump_path'] = dumped[0]
+                if name.startswith('OSA') and content_path:
+                    self._decision_context['content_path'] = content_path
+                self._record_decision(name, 'Observed', command=cmd, decision='Payload saved')
                 self._emit_exec_prompt(dump_result=message, dump_path=dumped[0], dump_bytes=dumped[1])
             except (RuntimeError, OSError) as error:
                 self._console('[exec sandbox] ' + str(error), error=True)
@@ -1598,6 +1646,8 @@ class Engine:
             return
         self._pending_exec = None
         self._pending_exec_token = None
+        self._record_decision(name, {'allow':'Allowed', 'fake':'Simulated', 'block':'Blocked'}[decision],
+                              command=cmd, decision=decision)
         self._console('[anti-debug] {} {}("{}")'.format(decision.upper(), name, cmd[:120]))
         if resumed is False:
             self._handle_anti_debug_hit()
@@ -1606,6 +1656,9 @@ class Engine:
 
     def _c_decide_fork(self, a):
         if self._pending_fork is None:
+            return
+        if a.get('token') is not None and a['token'] != self._decision_context.get('decision_id'):
+            self._emit_fork_prompt()
             return
         (name,) = self._pending_fork
         decision = a.get("decision", "parent")
@@ -1620,6 +1673,7 @@ class Engine:
             self._emit_subscriber_state()
             return
         self._pending_fork = None
+        self._record_decision(name, 'Simulated' if decision == 'child' else 'Allowed', decision=decision)
         self._console("[anti-debug] {}() → {}".format(name, decision))
         self._emit({"t": "running"})
 
@@ -1693,17 +1747,21 @@ class Engine:
         profile = a.get("profile", "manual")
         if profile not in ("manual", "intercept"):
             raise ValueError("unknown launch profile")
+        self._launch_setup = launch_controls(a.get('setup', []), stop_at)
         self._launch_profile = profile
         self.program, self.program_args, self.attach_pid = path, args, None
         self._launch(path, args)
-        if profile == "intercept" and self.dbg.process and self.dbg.process.GetState() == lldb.eStateStopped:
+
+    def _apply_launch_setup(self):
+        if getattr(self, '_launch_profile', 'manual') == 'intercept':
             self.dbg.exec_interactive = True
             for enable in (self.dbg.enable_anti_ptrace, self.dbg.enable_exec_sandbox):
                 ok, message = enable()
                 self._console("[launch] " + message, error=not ok)
                 if not ok:
                     break
-            self._emit_state()
+        for key in getattr(self, '_launch_setup', []):
+            self._set_defense(key, True)
 
     def _prepare_target_change(self):
         self._save_session()
@@ -1721,6 +1779,7 @@ class Engine:
         self._mem_follow = self._disasm_follow = None
         self._nav_history, self._nav_index = [], -1
         self._all_anti_requested = False
+        self._preset_prior = set()
         self._defense_failures = {}
         if hasattr(self, "trace_log"):
             self._c_trace_clear({})

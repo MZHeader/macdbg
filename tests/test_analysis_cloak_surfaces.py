@@ -7,7 +7,6 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 ENGINE_SOURCE = (ROOT / "GUI/server/engine.py").read_text()
 CONTROLLER_SOURCE = (ROOT / 'macdbg/core/session_controller.py').read_text()
-APP_SOURCE = (ROOT / "GUI/web/app.js").read_text()
 README_SOURCE = (ROOT / "README.md").read_text()
 CLAUDE_SKILL = ROOT / ".claude/skills/macdbg-agent/SKILL.md"
 CODEX_SKILL = ROOT / ".agents/skills/macdbg-agent/SKILL.md"
@@ -20,20 +19,21 @@ INCOMPATIBLE = "analysis cloak is incompatible with fork-tree tracing in v1"
 
 class SurfaceContractTests(unittest.TestCase):
     def test_gui_exposes_analysis_cloak(self):
-        self.assertIn("['Recommended'", APP_SOURCE)
-        self.assertIn("['analysis_cloak', 'Analysis cloak'", APP_SOURCE)
-        self.assertIn(
-            "environment · parent · VM files and hardware · images · "
-            "text integrity",
-            APP_SOURCE,
-        )
-        self.assertIn("['Advanced / individual defenses'", APP_SOURCE)
-        self.assertNotIn("['timing', 'Cloak timing'", APP_SOURCE)
+        setup = (ROOT / 'GUI/web/setup.js').read_text()
+        self.assertIn("['analysis_cloak', 'Analysis cloak'", setup)
+        self.assertIn('Apply preset', setup)
+        self.assertIn('Enabled by Analysis cloak', setup)
 
-    def test_frontend_renders_cloak_safety_and_error_status(self):
-        self.assertIn("analysis_cloak_safe", APP_SOURCE)
-        self.assertIn("analysis_cloak_error", APP_SOURCE)
-        self.assertIn("unsafe ·", APP_SOURCE)
+    def test_preset_removal_preserves_manual_components(self):
+        engine = make_all_anti_engine(preenabled_direct=True)
+        engine.dbg.enable_anti_mach_ports()
+        engine._t_all_anti()
+        engine._t_all_anti()
+        self.assertTrue(engine.dbg.anti_mach_bp_id)
+        self.assertTrue(engine.dbg.direct_syscall_bp_ids)
+        self.assertFalse(engine.dbg.direct_syscall_hardware)
+        self.assertFalse(engine.dbg.analysis_cloak.enabled)
+        self.assertFalse(engine.dbg.anti_sigtrap_on)
 
     def test_engine_exposes_toggle_and_all_status_fields(self):
         self.assertIn('"analysis_cloak": Engine._t_analysis_cloak', ENGINE_SOURCE)

@@ -1,8 +1,8 @@
 # Historical debugging and execution context
 
-## What Time Machine does
+## Instruction history
 
-Time Machine records single-instruction steps to a private, append-only JSONL file in the sample's dumps directory. Record starts a new history; Trace Run also starts recording if necessary. Trace Run stops on its instruction/time/address limit, a user breakpoint, signal, exception, thread change or recording error. Pause cancels automatic stepping. Ordinary Continue is explicitly recorded as a gap, not as an instruction trace.
+History records single-instruction steps to a private, append-only JSONL file in the sample's dumps directory. Record starts a new history; Trace Run also starts recording if necessary. Trace Run stops on its instruction/time/address limit, a user breakpoint, signal, exception, thread change or recording error. Pause cancels automatic stepping. Ordinary Continue is explicitly recorded as a gap, not as an instruction trace.
 
 Each instruction contains its bytes, mnemonic, operands, module, symbol, thread, stop ID, registers before execution, changes at the following stop, and captured memory before/after. Supported memory operands include ordinary scalar, SIMD and pair loads/stores, including indexed addressing. Atomic/exclusive/SVE accesses are not inferred. Optional captured ranges supplement operand memory. Other threads and kernel work can run between stops; records do not establish exclusive causation for every observed change.
 
