@@ -1,12 +1,59 @@
 import tempfile
 import unittest
 
+import lldb
+
 from GUI.server.workspace import Preferences
 from macdbg.core.code_navigation import blocks_for, CodeNavigation
 from unittest import mock
 
 
 class WorkspaceUnitTests(unittest.TestCase):
+    def test_call_context_keeps_raw_values_without_fabricating_arguments(self):
+        debugger = mock.Mock()
+        debugger.process.GetState.return_value = lldb.eStateStopped
+        frame = debugger.frame.return_value
+        frame.GetPC.return_value = 0x1000
+        frame.FindRegister.side_effect = lambda key: mock.Mock(
+            GetValueAsUnsigned=lambda: 0x1f070034 if key == 'x0' else 0)
+        navigation = CodeNavigation(debugger)
+        navigation.preview = mock.Mock(return_value='')
+        row = dict(addr=0x1000, mn='bl', ops='0x2000', comment='dyld3::kdebug_trace_dyld_marker')
+        navigation.instructions = mock.Mock(return_value=[row])
+        info = navigation.info(0x1000)
+        self.assertEqual(info['lines'], ['Call: '+row['comment']])
+        self.assertEqual(len(info['call_registers']), 8)
+        self.assertEqual([r['text'] for r in info['call_registers'] if not r['zero']],
+                         ['x0 = 0x1f070034'])
+        navigation.preview.assert_any_call(0x1f070034)
+        self.assertNotIn(mock.call(0), navigation.preview.call_args_list)
+        row['comment'] = 'open'
+        known = navigation.info(0x1000)
+        self.assertIn('O_RDONLY', ' '.join(known['lines']))
+        self.assertIn('flags (x1) = 0x0', known['lines'])
+        self.assertNotIn('call_registers', known)
+
+    def test_location_distinguishes_system_image_library_and_unresolved(self):
+        from GUI.server.snapshot import code_location
+        d=mock.Mock()
+        resolved=d.target.ResolveLoadAddress.return_value
+        image=resolved.GetModule.return_value
+        spec=mock.MagicMock()
+        image.GetFileSpec.return_value=spec
+        spec.__str__.return_value='/usr/lib/dyld'
+        fn=resolved.GetFunction.return_value
+        fn.GetName.return_value='bootstrap'
+        fn.GetStartAddress.return_value.GetLoadAddress.return_value=0x1000
+        loc=code_location(d,0x1010)
+        self.assertEqual((loc['kind'],loc['symbol'],loc['offset']),('system','bootstrap','0x10'))
+        spec.__str__.return_value='/Users/analyst/Shared.dylib'
+        self.assertEqual(code_location(d,0x1010)['kind'],'library')
+        d.target.GetExecutable.return_value=image.GetFileSpec.return_value
+        self.assertEqual(code_location(d,0x1010)['kind'],'target')
+        image.IsValid.return_value=False
+        d.process.GetMemoryRegionInfo.return_value.Success.return_value=False
+        self.assertEqual(code_location(d,0x1010)['kind'],'unknown')
+
     def test_short_reference_decode_does_not_claim_complete_coverage(self):
         navigation=CodeNavigation(mock.Mock())
         section=mock.Mock()
@@ -33,9 +80,15 @@ class WorkspaceUnitTests(unittest.TestCase):
     def test_preferences_and_launches_survive_a_new_server_instance(self):
         with tempfile.TemporaryDirectory(prefix='md-ui-prefs-',dir='/private/tmp') as directory:
             first = Preferences(directory)
-            first.update({'show_shortcuts':True,'font_size':16,'left_percent':70,'shortcuts':{'run_to':'F4'}})
+            first.data['appearance']=first.appearance({'collapsed':True,'hide_bytes':True,'other':42})
+            first.update({'ui_zoom':120,'show_shortcuts':True,'font_size':16,'left_percent':70,'shortcuts':{'run_to':'F4'}})
             first.remember({'path':'/tmp/benign fixture','args_text':'"two words"','name':'Local fixture','setup':['exec_sandbox','exec_interactive']},preset=True)
             second = Preferences(directory)
+            self.assertEqual(second.data['appearance'],{'collapsed':True,'hide_bytes':True})
+            self.assertEqual(second.data['settings']['ui_zoom'],120)
+            for invalid in (0, 115, 160, True):
+                with self.assertRaises(ValueError):
+                    second.update({'ui_zoom':invalid})
             self.assertTrue(second.data['settings']['show_shortcuts'])
             self.assertEqual(second.data['launches'][0]['setup'],['exec_sandbox','exec_interactive'])
             self.assertEqual(second.data['settings']['font_size'],16)

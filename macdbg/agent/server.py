@@ -178,6 +178,9 @@ def main(argv=None) -> int:
     import argparse
     p = argparse.ArgumentParser(prog="macdbg-agent-daemon")
     p.add_argument("--session-dir", required=True)
+    p.add_argument('--cwd')
+    p.add_argument('--env', action='append', default=[])
+    p.add_argument('--inherit-env', action='store_true')
     p.add_argument("--program", default=None)
     p.add_argument("--attach", type=int, default=None)
     p.add_argument("--stop-at", choices=("entry", "loader"), default="entry")
@@ -187,6 +190,8 @@ def main(argv=None) -> int:
     if prog_args and prog_args[0] == "--":
         prog_args = prog_args[1:]
     d = Daemon(ns.session_dir, ns.program, prog_args, ns.attach, ns.stop_at)
+    from ..core.launch import options
+    d.session.dbg.launch_options = options(ns.inherit_env, '\n'.join(ns.env), ns.cwd)
     return d.run()
 
 

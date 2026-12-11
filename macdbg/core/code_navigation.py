@@ -99,7 +99,7 @@ class CodeNavigation:
         if target is not None:
             links.append({'addr':target,'label':self.preview(target) or hex(target)})
         if not live:
-            return {**row, 'live':False, 'lines':['Static selection — register-dependent values are shown only at the current PC.'], 'links':links}
+            return {**row, 'live':False, 'has_context':bool(links), 'lines':['Static selection — register-dependent values are shown only at the current PC.'], 'links':links}
         def reg(name):
             if name in ('xzr','wzr'):
                 return 0
@@ -159,17 +159,30 @@ class CodeNavigation:
                       'write':['fd','buffer','length'], 'mprotect':['address','length','protection'],
                       'ptrace':['request','pid','address','data'], 'strcmp':['left','right'],
                       'memcmp':['left','right','length'], 'memcpy':['destination','source','length'],
-                      'objc_msgSend':['receiver','selector']}.get(signature,['argument '+str(i) for i in range(8)])
+                      'objc_msgSend':['receiver','selector']}.get(signature)
+            if not labels:
+                # Register contents alone cannot tell us how many arguments a
+                # call takes. Keep the full bank available for inspection.
+                registers = []
+                for index in range(8):
+                    key = 'x' + str(index)
+                    value = reg(key)
+                    if value is not None:
+                        preview = self.preview(value) if value else ''
+                        text = '{} = {:#x} {}'.format(key, value, preview).rstrip()
+                        registers.append({'text': text, 'zero': value == 0})
+                return {**row, 'live': True, 'lines': lines, 'links': links,
+                        'call_registers': registers}
             for index,label in enumerate(labels):
                 value = reg('x'+str(index))
                 if value is not None:
-                    lines.append('{} (x{}) = {:#x} {}'.format(label,index,value,self.preview(value)))
+                    preview = self.preview(value) if value else ''
+                    lines.append('{} (x{}) = {:#x} {}'.format(label,index,value,preview).rstrip())
                     if label=='flags' and signature in ('open','openat'):
                         access = {os.O_RDONLY:'O_RDONLY',os.O_WRONLY:'O_WRONLY',os.O_RDWR:'O_RDWR'}.get(value & os.O_ACCMODE,'unknown access')
                         names = [access]+[key for key in ('O_CREAT','O_TRUNC','O_APPEND','O_EXCL','O_NONBLOCK') if value & getattr(os,key)]
                         lines.append('Open flags: '+' | '.join(names))
-            lines.append('Known API argument labels' if signature else 'Raw ARM64 argument registers; signature unknown')
-        return {**row,'live':True,'lines':lines or ['No additional dynamic information for this instruction.'],'links':links}
+        return {**row,'live':True,'has_context':bool(lines or links),'lines':lines or ['No additional dynamic information for this instruction.'],'links':links}
 
     def arm_observation(self):
         self.sync()

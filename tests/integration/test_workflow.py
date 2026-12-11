@@ -154,6 +154,7 @@ class WorkflowTests(unittest.TestCase):
             from tests.integration.test_workflow import FIXTURE
             os.environ['MACDBG_TEST_EARLY_PTRACE'] = '1'
             s = AgentSession(str(FIXTURE), ['io'], stop_at='loader')
+            s.dbg.launch_options['environment']['MACDBG_TEST_EARLY_PTRACE'] = os.environ['MACDBG_TEST_EARLY_PTRACE']
             try:
                 boot = s.start()
                 assert boot['event'] == 'stop', boot
@@ -175,6 +176,7 @@ class WorkflowTests(unittest.TestCase):
             from tests.integration.test_workflow import FIXTURE
             os.environ['MACDBG_TEST_EARLY_PTRACE'] = 'syscall'
             s = AgentSession(str(FIXTURE), ['io'], stop_at='loader')
+            s.dbg.launch_options['environment']['MACDBG_TEST_EARLY_PTRACE'] = os.environ['MACDBG_TEST_EARLY_PTRACE']
             try:
                 assert s.start()['event'] == 'stop'
                 assert s.dispatch('defense_enable', {'name':'anti_ptrace'})['ok']

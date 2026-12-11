@@ -15,7 +15,7 @@
     }
     function status(result) {
       if(!result||!mounted)return;
-      if(result.path!==historyPath){historyPath=result.path;page=0;next=0;cursor=0;selected=null;selectionRequest++;$('#history-detail').textContent='Select a record to inspect its historical state.';}
+      if(result.path!==historyPath){historyPath=result.path;u.historical(null);page=0;next=0;cursor=0;selected=null;selectionRequest++;$('#history-detail').textContent='Select a record to inspect its historical state.';}
       total=result.total||0;
       $('#history-status').textContent=(result.recording?'Recording':'History')+' · '+total+' records'+(result.automatic?' · auto-stepping':'')+(result.error?' · '+result.error:'');
       $('#history-coverage').textContent=result.coverage||'';
@@ -40,11 +40,11 @@
       if(index<1||index>total)return;
       const token=++selectionRequest,path=historyPath;
       const result=await trace('read',{index});if(!result||token!==selectionRequest||path!==historyPath)return;
-      cursor=index;selected=result;
+      cursor=index;selected=result;u.historical(result);
       $('#history-position').value=index;$('#history-index').textContent=index+' / '+total;
       $('#history-prev').disabled=index<=1;$('#history-next').disabled=index>=total;
       $$('#history-table [data-record]').forEach(row=>row.classList.toggle('selected',+row.dataset.record===index));
-      $('#history-live').disabled=!result.pc||!u.paused();
+      $('#history-live').disabled=!result.location||!u.paused()||!state?.sample_hash||state.sample_hash!==state.instruction_trace?.sha256;
       const instruction=result.type==='instruction';
       const registers=Object.entries(result.registers||{});
       const registerTable=entries=>'<table class="grid"><thead><tr><th>Register</th><th>Before</th><th>After</th></tr></thead><tbody>'+entries.map(([name,value])=>`<tr class="${result.changes?.[name]?'trace-changed':''}"><td>${esc(name)}</td><td>${esc(value)}</td><td>${esc(result.changes?.[name]?.after||value)}</td></tr>`).join('')+'</tbody></table>';
@@ -108,16 +108,31 @@
     function mount() {
       mounted=true;
       $('#tb-history').innerHTML=`<div class="view-toolbar"><button class="mini" id="history-record">Record…</button><button class="mini" id="history-stop">Stop recording</button><button class="mini" id="history-open">Open saved trace…</button><button class="mini" id="history-export">Export LLM context…</button><span id="history-status">No recording</span></div><div class="view-toolbar"><label>Steps <input id="trace-count" type="number" min="1" max="100000" value="1000"/></label><label>Seconds <input id="trace-seconds" type="number" min="1" max="300" value="30"/></label><input id="trace-until" placeholder="Stop at address (optional)"/><button class="mini" id="history-run">Trace Run</button><button class="mini" id="history-pause">Pause</button></div><div class="m-hint" id="history-coverage"></div><div class="file-path" id="history-file"></div><div class="view-toolbar"><input id="history-search" placeholder="Search instructions, values, symbols…"/><input id="history-address" placeholder="PC or memory address"/><select id="history-access" aria-label="Memory access filter"><option value="">All records</option><option value="read">Memory reads</option><option value="write">Memory writes</option><option value="snapshot">Captured ranges</option></select><button class="mini" id="history-find">Find</button><button class="mini" id="history-writer">Previous observed write</button></div><div class="history-layout"><div class="history-list"><div class="scroll"><table class="grid" id="history-table"></table></div><div class="view-toolbar"><button class="mini" id="history-page-back">Previous page</button><button class="mini" id="history-more">Next scan/page</button></div></div><div class="history-inspector"><div class="view-toolbar"><button class="mini" id="history-prev">← Record</button><input type="range" min="1" max="1" value="1" id="history-position" aria-label="Historical record"/><button class="mini" id="history-next">Record →</button><span id="history-index"></span><button class="mini" id="history-live">Follow address in live CPU</button></div><div class="scroll" id="history-detail"><p>Record steps or open an existing JSONL trace. Historical registers and memory stay separate from the live CPU.</p></div></div></div>`;
-      $('#tb-environment').innerHTML=`<div class="view-toolbar"><button class="mini" id="environment-refresh">Refresh</button><span id="environment-status"></span></div><div class="scroll environment-sections"><section><h3>Offline connectivity</h3><p id="network-status" class="m-hint"></p><div class="form-grid"><label>Domains (one per line)<textarea class="m-input" id="network-hosts" placeholder="connectivity.example.test"></textarea></label><label>Response body<textarea class="m-input" id="network-body">online</textarea></label><label>HTTP status<input class="m-input" id="network-code" type="number" value="200" min="200" max="599"/></label><label>Destination port<input class="m-input" id="network-port" type="number" value="80" min="1" max="65535"/></label></div><label><input id="network-tls" type="checkbox"/> HTTPS responder (target must trust its certificate)</label><div class="form-grid"><label>TLS certificate PEM path<input class="m-input" id="network-cert" placeholder="/path/to/server.crt"/></label><label>TLS private key PEM path<input class="m-input" id="network-key" placeholder="/path/to/server.key"/></label></div><label><input id="network-reachability" type="checkbox"/> Report connectivity through supported reachability APIs</label><div class="view-toolbar"><button class="mini" id="network-enable">Enable simulation</button><button class="mini" id="network-disable">Disable simulation</button></div><pre id="network-rules"></pre></section><section><h3>Executable-memory syscall coverage</h3><p id="syscall-status" class="m-hint"></p><button class="mini" id="syscall-toggle">Monitor new executable code</button><pre id="syscall-regions"></pre></section><section><h3>Related processes</h3><p id="process-coverage" class="m-hint"></p><table class="grid" id="process-table"></table></section><section><h3>Native signal delivery</h3><p id="signal-coverage" class="m-hint"></p><table class="grid" id="signal-table"></table></section></div>`;
-      const patchTools=document.createElement('div');patchTools.className='view-toolbar';$('#tb-patches').prepend(patchTools);
+      $('#tb-environment').innerHTML=`<div class="view-toolbar"><button class="mini" id="environment-refresh">Refresh</button><span id="environment-status"></span></div><div class="scroll environment-sections"><section><h3>Offline connectivity</h3><p class="m-hint">Native DNS can run before redirection. Unmatched traffic uses the normal network. Restart stops simulation.</p><p id="network-status" class="m-hint"></p><div class="form-grid"><label>Domains (one per line)<textarea class="m-input" id="network-hosts" placeholder="connectivity.example.test"></textarea></label><label>Response body<textarea class="m-input" id="network-body">online</textarea></label><label>HTTP status<input class="m-input" id="network-code" type="number" value="200" min="200" max="599"/></label><label>Destination port<input class="m-input" id="network-port" type="number" value="80" min="1" max="65535"/></label></div><label><input id="network-tls" type="checkbox"/> HTTPS responder (target must trust its certificate)</label><div class="form-grid"><label>TLS certificate PEM path<input class="m-input" id="network-cert" placeholder="/path/to/server.crt"/></label><label>TLS private key PEM path<input class="m-input" id="network-key" placeholder="/path/to/server.key"/></label></div><label><input id="network-reachability" type="checkbox"/> Report connectivity through supported reachability APIs</label><div class="view-toolbar"><button class="mini" id="network-enable">Enable simulation</button><button class="mini" id="network-disable">Disable simulation</button></div><pre id="network-rules"></pre></section><section><h3>Executable-memory syscall coverage</h3><p id="syscall-status" class="m-hint"></p><button class="mini" id="syscall-toggle">Monitor new executable code</button><pre id="syscall-regions"></pre></section><section><h3>Related processes</h3><p id="process-coverage" class="m-hint"></p><table class="grid" id="process-table"></table></section><section><h3>Native signal delivery</h3><p id="signal-coverage" class="m-hint"></p><table class="grid" id="signal-table"></table></section></div>`;
+      const patchTools=document.createElement('div');patchTools.id='patch-controls';patchTools.className='view-toolbar';$('#tb-patches').prepend(patchTools);
       u.button(patchTools,'Assemble at selection…',assemble,'mini');u.button(patchTools,'Export patched binary…',()=>exportPatches(false),'mini');u.button(patchTools,'Export manifest…',()=>exportPatches(true),'mini');u.button(patchTools,'Import manifest…',importPatches,'mini');
+      const saved=document.createElement('span');saved.id='saved-patch-count';patchTools.append(saved);
+      for(const [operation,label] of [['reapply','Reapply saved'],['discard','Discard saved']]){
+        u.button(patchTools,label,()=>{
+          const run_id=state.run_id;
+          const dlg=u.dialog(label+' patches?', '<p>'+state.saved_patches+' saved ranges. '+
+            (operation==='discard'?'This clears the saved set.':'All original bytes must match the main image on disk and in memory.')+'</p>');
+          u.button(dlg.foot,label,async()=>{
+            if(await u.analysis('patch_action',{operation,run_id}))u.closeModal();
+          },'btn primary');
+        },'mini').id='patch-'+operation;
+      }
       const assembleButton=document.createElement('button');assembleButton.className='mini';assembleButton.textContent='Assemble';assembleButton.onclick=assemble;$('#disasm-status').parentElement.appendChild(assembleButton);
       $('#history-record').onclick=startRecording;$('#history-run').onclick=traceRun;$('#history-pause').onclick=()=>u.cmd('interrupt');
       $('#history-stop').onclick=async()=>{const r=await trace('stop');status(r);loadHistory(page);};
       $('#history-find').onclick=()=>loadHistory(0);$('#history-search').onkeydown=e=>{if(e.key==='Enter')loadHistory(0);};
       $('#history-more').onclick=()=>loadHistory(next);$('#history-page-back').onclick=()=>loadHistory(Math.max(0,page-100));
       $('#history-prev').onclick=()=>selectRecord(cursor-1);$('#history-next').onclick=()=>selectRecord(cursor+1);$('#history-position').onchange=()=>selectRecord(+$('#history-position').value);
-      $('#history-live').onclick=()=>{if(selected?.pc&&u.paused()){u.cmd('follow_disasm',{addr:selected.pc});u.showView('cpu');}};
+      $('#history-live').onclick=async()=>{
+        if(!selected?.location||!u.paused())return;
+        const target=await u.analysis('investigation',{operation:'history_address',path:historyPath,index:cursor,run_id:state.run_id});
+        if(target)u.cmd('follow_disasm',{addr:target.address});
+      };
       $('#history-writer').onclick=async()=>{const address=$('#history-address').value;if(!address){u.toast('Enter a memory address to find a previous observed write.');return;}const r=await trace('query',{address,access:'write',before:cursor||total+1,limit:1});if(r?.rows.length)selectRecord(r.rows[0].n);else u.toast(r?.complete?'No earlier observed write in this recording.':'No match in the previous 5,000 records; use paged memory-write search to scan further.');};
       $('#history-open').onclick=async()=>{const path=await u.promptDialog({title:'Open instruction recording',placeholder:'Absolute path to instructions-….jsonl'});if(path){const r=await trace('open',{path});if(r){cursor=0;status(r);loadHistory();}}};
       $('#history-export').onclick=()=>{const dlg=u.dialog('Export LLM context',`<p>The report includes binary/module provenance, full register snapshots, captured bytes and debugger interventions. The complete verbose JSONL is already saved.</p><div class="form-grid"><label>First record<input class="m-input" id="export-first" type="number" min="1" value="${cursor||1}"/></label><label>Record count<input class="m-input" id="export-count" type="number" min="1" max="10000" value="1000"/></label></div>`);u.button(dlg.foot,'Export context log',async()=>{const r=await trace('export',{start:+$('#export-first').value,count:+$('#export-count').value});if(r){u.closeModal();resultPath(r);}},'btn primary');};
@@ -126,8 +141,20 @@
       $('#network-enable').onclick=async()=>{const tls=$('#network-tls').checked;const rules=$('#network-hosts').value.split(/\s+/).filter(Boolean).map(host=>({host,status:+$('#network-code').value,port:+$('#network-port').value,body:$('#network-body').value,tls,...(tls?{tls_cert:$('#network-cert').value.trim(),tls_key:$('#network-key').value.trim()}:{})}));await u.analysis('offline_network',{enabled:true,rules,reachability:$('#network-reachability').checked});environment();};
       $('#network-disable').onclick=async()=>{await u.analysis('offline_network',{enabled:false});environment();};
     }
-    return {mount,assemble,startRecording,show(name){view=name;if(!mounted)return;if(name==='history')loadHistory(page);if(name==='environment')environment();},
-      onState(nextState){const changed=!state||state.process_id!==nextState.process_id;state=nextState;status(state.instruction_trace);if(view==='history')loadHistory(page);if(view==='environment'&&changed)environment();if(['exited','detached','invalid','crashed'].includes(state.process_state)){$('#network-status').textContent='Target ended. Offline connectivity simulation stopped.';$('#network-rules').textContent='';}['#history-record','#history-run','#network-enable','#syscall-toggle'].forEach(id=>$(id).disabled=!u.paused());},
+    return {mount,assemble,startRecording,
+      capture:()=>({cursor,page,historyPath}),
+      restore(saved){
+        if(saved.historyPath!==historyPath)return;
+        page=saved.page;
+        if(saved.cursor)selectRecord(saved.cursor);
+      },
+      show(name){view=name;if(!mounted)return;if(name==='history')loadHistory(page);if(name==='environment')environment();},
+      onState(nextState){
+        $('#saved-patch-count').textContent=(nextState.saved_patches||0)+' saved';
+        $('#patch-reapply').disabled=!u.paused()||!nextState.saved_patches||nextState.patches.length>0||!nextState.can_restart;
+        $('#patch-discard').disabled=!u.paused()||!nextState.saved_patches;
+        $('#history-live').disabled=!selected?.location||!u.paused()||!nextState.sample_hash||nextState.sample_hash!==nextState.instruction_trace?.sha256;
+        const changed=!state||state.process_id!==nextState.process_id;state=nextState;status(state.instruction_trace);if(view==='history')loadHistory(page);if(view==='environment'&&changed)environment();if(['exited','detached','invalid','crashed'].includes(state.process_state)){$('#network-status').textContent='Target ended. Offline connectivity simulation stopped.';$('#network-rules').textContent='';}['#history-record','#history-run','#network-enable','#syscall-toggle'].forEach(id=>$(id).disabled=!u.paused());},
       running(){if(!mounted)return;['#history-record','#history-run','#history-live','#network-enable','#network-disable','#syscall-toggle'].forEach(id=>$(id).disabled=true);}};
   }};
 })();

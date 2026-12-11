@@ -9,6 +9,43 @@ from macdbg.core.memory import hexdump_rows
 from .syntax import mnemonic_class, operand_spans
 
 
+def code_location(debugger, address):
+    """Describe the viewed address without changing the selected thread or PC."""
+    import lldb
+    target = debugger.target
+    resolved = target.ResolveLoadAddress(address)
+    module = resolved.GetModule()
+    result = dict(address=hex(address), kind='unknown', module='', symbol='', offset=None)
+    if not module.IsValid():
+        region = lldb.SBMemoryRegionInfo()
+        error = debugger.process.GetMemoryRegionInfo(address, region)
+        if (error.Success() and region.IsMapped() and region.IsExecutable()
+                and region.GetRegionBase() <= address < region.GetRegionEnd()):
+            result['kind'] = 'mapped' if region.GetName() else 'anonymous'
+            result['module'] = region.GetName() or 'Executable memory'
+            result['offset'] = hex(address - region.GetRegionBase())
+        return result
+    spec = module.GetFileSpec()
+    path = str(spec)
+    if spec == target.GetExecutable():
+        kind = 'target'
+    elif path.startswith(('/System/Library/', '/usr/lib/', '/System/Volumes/Preboot/Cryptexes/OS/usr/lib/',
+                          '/System/Volumes/Preboot/Cryptexes/OS/System/Library/')):
+        kind = 'system'
+    else:
+        kind = 'library'
+    result.update(kind=kind, module=spec.GetFilename() or path, path=path)
+    start = module.GetObjectFileHeaderAddress().GetLoadAddress(target)
+    for symbol in (resolved.GetFunction(), resolved.GetSymbol()):
+        if symbol.IsValid() and symbol.GetName():
+            result['symbol'] = symbol.GetName()
+            start = symbol.GetStartAddress().GetLoadAddress(target)
+            break
+    if start <= address:
+        result['offset'] = hex(address - start)
+    return result
+
+
 def _gutter_cols(row) -> List[List[str]]:
     """4 [char, class] pairs for the branch-arrow gutter."""
     gutter = (getattr(row, "gutter", None) or "    ")[:4].ljust(4)

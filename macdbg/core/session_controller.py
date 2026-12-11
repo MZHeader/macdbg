@@ -1,7 +1,7 @@
 """Shared stop interpretation for native GUI and headless sessions."""
 import lldb
 
-ANALYSIS_COMMANDS = {'memory_map','memory_monitor','memory_snapshot','memory_compare',
+ANALYSIS_COMMANDS = {'investigation','patch_action','memory_export','memory_map','memory_monitor','memory_snapshot','memory_compare',
                      'execution_guard','queue_defense','identity_profile','analysis_events','tracer_config','scan_syscalls',
                      'instruction_trace', 'signal_policy', 'related_processes', 'syscall_monitor', 'offline_network'}
 
@@ -15,8 +15,21 @@ def analysis_command(debugger, tracer, command, args):
             raise ValueError('expected an integer')
         return int(value,0) if isinstance(value,str) else int(value)
     memory = debugger.memory_analysis
+    if command == 'investigation':
+        from .investigation import command as investigate
+        return investigate(debugger, tracer, **args)
+    if command == 'patch_action':
+        from .patch_export import manage
+        return manage(debugger, **args)
+    if command == 'memory_export':
+        return memory.export_changes(number('id'))
     if command == 'offline_network':
-        return debugger.offline_network.configure(**args) if args else debugger.offline_network.status()
+        if not args:
+            return debugger.offline_network.status()
+        result = debugger.offline_network.configure(**args)
+        if debugger.run:
+            debugger.run.update(debugger, simulation_active=result['enabled'])
+        return result
     if command == 'signal_policy':
         from .session_tools import signal_policy
         return signal_policy(debugger, **args)

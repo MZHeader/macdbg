@@ -24,7 +24,7 @@
   const sessionToken = suppliedToken || sessionStorage.getItem('macdbg-token') || '';
 
   async function cmd(name, args) {
-    if (workspace && ['follow_disasm','snap_pc','navigate_history','search'].includes(name)) workspace.showView('cpu');
+    if (workspace && ['follow_disasm','snap_pc','navigate_history','search'].includes(name)) workspace.showView('cpu','jump');
     try {
       const r = await fetch('/cmd', {
         method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Macdbg-Token': sessionToken },
@@ -49,7 +49,7 @@
   function refreshActivity() {
     activity?.update(traceRows, lastState?.analysis_events?.hits || []);
   }
-  let lastState = null;
+  let lastState = null, previousLocation = null;
   let selDisasm = null;   // address of the single-clicked disassembly line
   let traceRows = [];
   let traceBytes = 0;
@@ -107,13 +107,15 @@
   //  render: full state snapshot
   // ===========================================================================
   function onState(st) {
-    if (lastState && lastState.process_id !== st.process_id) selDisasm = null;
+    if (lastState && (lastState.run_id !== st.run_id || lastState.thread_id !== st.thread_id || lastState.frame_index !== st.frame_index)) selDisasm = st.disasm_center ?? null;
     else if (st.disasm_center != null && (!lastState || st.disasm_center !== lastState.disasm_center)) selDisasm=st.disasm_center;
     else if (lastState && (lastState.stop_id !== st.stop_id || (lastState.disasm_center != null && st.disasm_center == null))) selDisasm=null;
     if (!st.pending_decision || lastState?.process_id !== st.process_id) pendingPrompt = null;
     $('#pending-review').classList.toggle('hidden', !st.pending_decision);
     lastState = st;
-    renderDisasm(st);
+    const sameLocation = previousLocation === [st.run_id,st.stop_id,st.thread_id,st.disasm_center].join('/');
+    previousLocation = [st.run_id,st.stop_id,st.thread_id,st.disasm_center].join('/');
+    renderDisasm(st, sameLocation);
     renderRegs(st);
     if (!workspace) { renderHex($('#memory'), st.memory); renderHex($('#stack'), st.stack); }
     for (let i = 1; i <= 3; i++) renderWatch(i, (st.watches || [])[i - 1]);
@@ -173,11 +175,12 @@
   }
 
   // ---- disassembly ---------------------------------------------------------
-  function renderDisasm(st) {
+  function renderDisasm(st, keepScroll) {
     const rows = st.disasm || [];
     let html = '';
-    for (const r of rows) {
-      if (r.func) html += `<div class="funchead">▼ ${esc(r.func)}:</div>`;
+    const styles=window.MacdbgWorkspaceModel.codeStyles(rows);
+    for (const [index,r] of rows.entries()) {
+      if (r.func) html += `<div class="funchead">${esc(r.func)}:</div>`;
       const gut = (r.gutter || []).map(g => `<span class="${g[1]}">${esc(g[0])}</span>`).join('');
       const pcmk = r.pc ? '<span class="mk mk-pc">▶</span>' : '<span class="mk"> </span>';
       const bpmk = `<button class="mk bp-gutter ${r.bp ? (r.bp_on ? 'mk-bp-on' : 'mk-bp-off') : ''}" aria-label="Toggle breakpoint at ${hx(r.addr)}">${r.bp ? (r.bp_on ? '●' : '○') : '·'}</button>`;
@@ -187,7 +190,7 @@
       if (r.comment) tail += ` <span class="d-comment">; ${esc(r.comment)}</span>`;
       if (r.hint) tail += ` <span class="d-hint">${esc(r.hint)}</span>`;
       if (r.note) tail += ` <span class="d-note">← ${esc(r.note)}</span>`;
-      html += `<div class="drow${r.pc ? ' is-pc' : ''}${r.addr === selDisasm ? ' sel' : ''}" data-addr="${r.addr}" data-ops="${esc(opsRaw)}">`
+      html += `<div class="drow${styles[index]}${r.pc ? ' is-pc' : ''}${r.addr === selDisasm ? ' sel' : ''}" data-addr="${r.addr}" data-ops="${esc(opsRaw)}">`
         + `<span class="gutter">${gut}</span>${pcmk}${bpmk}`
         + `<span class="d-addr">${hx(r.addr)}</span>`
         + `<span class="d-bytes">${esc(pad(r.bytes, 11))}</span>`
@@ -199,13 +202,14 @@
     // center: on browse-center if set, else on pc
     let target = st.disasm_center != null ? el.querySelector(`.drow[data-addr="${st.disasm_center}"]`) : null;
     if (!target) target = el.querySelector('.drow.is-pc');
-    if (target) target.scrollIntoView({ block: 'center' });
+    if (target && !keepScroll) target.scrollIntoView({ block: 'center' });
     $('#disasm-status').textContent = st.disasm_center != null
       ? 'browsing ' + hx(st.disasm_center) + (workspace?.shortcut('snap_pc') ? ' · '+workspace.shortcut('snap_pc')+' to snap to PC' : '')
       : (selDisasm != null ? 'selected ' + hx(selDisasm) : '');
   }
 
   // ---- registers + flags ---------------------------------------------------
+  const registerExpanded=new Map();
   function renderRegs(st) {
     const row = r => {
       const annot = r.annot ? ` <span class="r-annot">${esc(r.annot)}</span>` : '';
@@ -214,7 +218,23 @@
     };
     const registers = st.registers || [];
     $('#pinned-regs').innerHTML = pinnedRegisters.flatMap(name => registers.filter(r => r.name === name)).map(row).join('');
-    $('#regs').innerHTML = registers.filter(r => !pinnedRegisters.includes(r.name)).map(row).join('') || '<div class="empty-note">no registers</div>';
+    const host=$('#regs');
+    const scroll=host.scrollTop;
+    const groups=window.MacdbgWorkspaceModel.registerGroups(registers,pinnedRegisters);
+    host.replaceChildren();
+    for (const group of groups) {
+      const section=el('details','register-group');
+      const heading=traceText('summary','',group.label);
+      const count=group.rows.filter(r=>r.changed).length;
+      if(count)heading.appendChild(traceText('small','reg-delta',count+' changed'));
+      section.open=registerExpanded.get(group.label) ?? ['Execution','Arguments','General purpose'].includes(group.label);
+      section.ontoggle=()=>{if(section.isConnected)registerExpanded.set(group.label,section.open);};
+      section.appendChild(heading);
+      section.insertAdjacentHTML('beforeend',group.rows.map(row).join(''));
+      host.appendChild(section);
+    }
+    if(!registers.length)host.appendChild(traceText('div','empty-note','No register context'));
+    host.scrollTop=scroll;
     renderFlags(st);
   }
 
@@ -282,7 +302,7 @@
       });
       if (target) {
         const cr = el.getBoundingClientRect(), rr = target.getBoundingClientRect();
-        el.scrollTop += (rr.top - cr.top) - el.clientHeight / 2 + rr.height / 2;
+        el.scrollTop += (rr.top - cr.top + rr.height / 2) / (workspace?.scale() || 1) - el.clientHeight / 2;
       }
     }
   }
@@ -311,20 +331,26 @@
         + `<td class="${r[5] ? 'c-en-on' : 'c-en-off'}">${r[5] ? '✓' : '×'}</td></tr>`).join(''),
       'No breakpoints. Use the instruction gutter to add one.');
   }
+  async function inspectContext(tid, frame=0) {
+    const value=await cmdSync('inspect_context',{tid,frame,stop_id:lastState.stop_id,run_id:lastState.run_id});
+    if(value) workspace.showView('cpu');
+  }
   function renderCallstack(rows) {
-    tbl('cs-table', ['#', 'pc', 'function', 'module'],
+    tbl('cs-table', ['#', 'pc', 'function', 'module',''],
       rows.map(r => `<tr data-addr="${esc(r[1])}"><td class="c-dim">${r[0]}</td>`
         + `<td class="c-addr">${esc(r[1])}</td><td class="c-sym">${esc(r[2])}</td>`
-        + `<td class="c-dim">${esc(r[3])}</td></tr>`).join(''), 'no frames');
+        + `<td class="c-dim">${esc(r[3])}</td><td><button class="mini" data-frame="${r[0]}">Inspect frame</button></td></tr>`).join(''), 'no frames');
+    $$('#cs-table [data-frame]').forEach(b=>b.onclick=()=>inspectContext(lastState.thread_id,+b.dataset.frame));
   }
   function renderThreads(rows) {
-    tbl('th-table', ['tid', '#', 'name', 'pc', 'function'],
+    tbl('th-table', ['tid', '#', 'name', 'pc', 'function',''],
       rows.map(r => {
         const sel = String(r[2]).startsWith('*');
         return `<tr class="${sel ? 'sel-thread' : ''}" data-tid="${esc(r[0])}" data-addr="${esc(r[3])}">`
           + `<td>${esc(r[0])}</td><td class="c-dim">${r[1]}</td><td>${esc(r[2])}</td>`
-          + `<td class="c-addr">${esc(r[3])}</td><td class="c-sym">${esc(r[4])}</td></tr>`;
+          + `<td class="c-addr">${esc(r[3])}</td><td class="c-sym">${esc(r[4])}</td><td><button class="mini" data-select-thread="${esc(r[0])}">Select thread</button></td></tr>`;
       }).join(''), 'no threads');
+    $$('#th-table [data-select-thread]').forEach(b=>b.onclick=()=>inspectContext(b.dataset.selectThread));
   }
   function renderModules(rows) {
     tbl('mod-table', ['name', 'base', 'size', 'triple'],
@@ -333,15 +359,15 @@
         + `<td class="c-dim">${esc(r[3])}</td></tr>`).join(''), 'no modules');
   }
   function renderStrings(rows) {
-    tbl('str-table', ['src', 'address', 'len', 'string'],
+    tbl('str-table', ['src', 'address', 'len', 'encoding', 'region', 'string'],
       rows.map(r => `<tr data-addr="${esc(r[1])}" data-str="${esc(r[3])}"><td class="src-${r[0]}">${esc(r[0])}</td>`
         + `<td class="c-addr">${esc(r[1])}</td><td class="c-dim">${r[2]}</td>`
-        + `<td class="c-str">${esc(r[3])}</td></tr>`).join(''),
+        + `<td class="c-dim">${esc(r[4]||'ASCII')}</td><td class="c-dim">${esc(r[5]||'Image')}</td><td class="c-str">${esc(r[3])}</td></tr>`).join(''),
       'no strings — right-click → Rescan, or run the target');
   }
   function renderPatches(rows) {
     tbl('patch-table', ['#', 'address', 'original', 'patched', 'size'],
-      rows.map(r => `<tr data-patchidx="${r[0]}" data-addr="${esc(r[1])}" data-orig="${esc(r[2])}"><td class="c-dim">${r[0]}</td>`
+      rows.map((r,i) => `<tr data-patchidx="${r[0]}" data-addr="${esc(r[1])}" data-run="${lastState.run_id}"><td class="c-dim">${i+1}</td>`
         + `<td class="c-addr">${esc(r[1])}</td><td class="c-orig">${esc(r[2])}</td>`
         + `<td class="c-new">${esc(r[3])}</td><td class="c-dim">${r[4]}</td></tr>`).join(''), 'no patches');
   }
@@ -349,10 +375,11 @@
   // ---- trace ---------------------------------------------------------------
   function renderTraceStatus(ts) {
     if (!ts) return;
-    $('#tracer-state').textContent = ts.on ? 'ON' : 'off';
+    $('#tracer-state').textContent = ts.on ? 'Stop trace' : 'Start trace';
+    $('#tb-tracer').setAttribute('aria-pressed',String(ts.on));
     $('#tb-tracer').classList.toggle('active', !!ts.on);
     $('#scope-label').textContent = ts.scope || '';
-    $('#trace-info').textContent = `API events ${ts.on ? 'ON' : 'off'} · ${ts.scope}`;
+    $('#trace-info').textContent = `API events ${ts.on ? 'ON' : 'off'} · ${ts.scope} · returns ${ts.config?.returns ? 'on' : 'off'}`;
   }
   function addTrace(m) {
     if (traceEpoch !== m.epoch) { traceRows = []; traceBytes = 0; traceEpoch = m.epoch; }
@@ -385,8 +412,10 @@
     traceRenderPending = true;
     requestAnimationFrame(() => { traceRenderPending = false; rebuildTrace(); });
   }
-  function hasNetworkDetails(m) {
-    return !!(m.phase === 'return' || m.return_error || m.payload || m.capture_error || (m.http_requests && m.http_requests.length));
+  const {traceCalls, traceResult} = window.MacdbgWorkspaceModel;
+  function callFor(row) {
+    return traceCalls(traceRows).find(call => call.entry === row || call.result === row)
+      || traceCalls([row])[0];
   }
   const traceSearchCache = new WeakMap();
   function traceSearchText(m) {
@@ -395,6 +424,8 @@
     const requests = (m.http_requests || []).map(r => [r.method, r.url,
       (r.headers || []).map(h => h.name + ': ' + h.value).join(' '), bodyText(r.body)].join(' '));
     const value = [m.call, m.caller, m.caller_module, m.pid, m.tid,
+      m.entry_call, m.return_error, m.errno_name, m.errno == null ? '' : 'errno '+m.errno,
+      m.invocation == null ? '' : '#'+m.invocation,
       m.capture_source, m.capture_error, bodyText(m.payload), ...requests].join(' ').toLowerCase();
     traceSearchCache.set(m, value);
     return value;
@@ -458,15 +489,15 @@
       button.onclick = () => copy(String(body.data)); raw.appendChild(button);
     }
   }
-  function openTraceDetails(m) {
-    // Network contents are untrusted; construct their text with textContent.
-    const modal = el('div', 'modal modal-trace');
-    modal.appendChild(traceText('div', 'm-head', 'Trace event · #' + m.n));
-    const body = el('div', 'm-body');
+  function renderTraceEvent(body, m) {
+    // All target-supplied data stays text, including payloads and file names.
+    body.appendChild(traceText('h4', '', (m.phase === 'return' ? 'Return' : m.phase === 'capture-end' ? 'Capture end' : 'Entry')+' · #'+m.n));
     body.appendChild(traceText('p', 'mono trace-content', m.call));
     body.appendChild(traceText('p', 'm-hint', [m.timestamp, m.capture_source,
-      m.pid == null ? '' : 'PID ' + m.pid, m.tid == null ? '' : 'TID ' + m.tid].filter(Boolean).join(' · ')));
-    body.appendChild(traceText('p', 'm-hint', m.phase === 'return' ? 'Return observation · invocation ' + m.invocation + (m.errno == null ? '' : ' · errno ' + m.errno) : 'API entry captures record submitted data; delivery is not confirmed.'));
+      m.pid == null ? '' : 'PID ' + m.pid, m.tid == null ? '' : 'TID ' + m.tid,
+      m.caller ? (m.caller_module || '')+' '+m.caller : '',
+      m.errno == null ? '' : 'errno '+m.errno+' '+(m.errno_name || '')].filter(Boolean).join(' · ')));
+    if (m.return_error) body.appendChild(traceText('p','m-hint c-red','Return unavailable · '+m.return_error));
     if (m.capture_error) body.appendChild(traceText('p', 'm-hint c-red', 'Capture unavailable: ' + m.capture_error));
     if (m.assembly_skipped) body.appendChild(traceText('p', 'm-hint', 'HTTP assembly: ' + m.assembly_skipped));
     (m.http_requests || []).forEach((request, i) => {
@@ -488,49 +519,104 @@
     if (m.payload) traceBody(body, m.payload, 'Raw API buffer');
     const raw = traceSection(body, 'Complete event JSON', false);
     raw.appendChild(traceText('pre', 'mono trace-content', JSON.stringify(m, null, 2)));
+  }
+  function openTraceDetails(m) {
+    const call = callFor(m);
+    const {entry, result} = call;
+    const modal = el('div', 'modal modal-trace');
+    const title = m.invocation != null ? 'API call · invocation #'+m.invocation : 'Trace event · #'+m.n;
+    modal.appendChild(traceText('div', 'm-head', title));
+    const body = el('div', 'm-body');
+    if (!entry) {
+      body.appendChild(traceText('p','m-hint','Entry outside the retained window. Check the full trace.'));
+      if (result.entry_call) body.appendChild(traceText('p','mono trace-content',result.entry_call));
+    } else if (result) {
+      body.appendChild(traceText('p','m-hint', 'Entry #'+entry.n+' · Return #'+result.n+'   '+traceResult(call).label));
+    } else if (!result && entry.phase !== 'capture-end' && !entry.return_error) {
+      body.appendChild(traceText('p','m-hint',entry.invocation != null
+        ? 'No matching return in the retained window. Outcome unknown.'
+        : 'Entry observation only. No return was recorded for this call.'));
+    }
+    if (entry) renderTraceEvent(body,entry);
+    if (result) renderTraceEvent(body,result);
     modal.appendChild(body);
     const foot = el('div', 'm-foot');
-    const copyButton = traceText('button', 'btn', 'Copy complete event JSON');
-    copyButton.onclick = () => copy(JSON.stringify(m, null, 2));
+    const copyButton = traceText('button', 'btn', entry && result ? 'Copy paired JSON' : 'Copy complete event JSON');
+    copyButton.onclick = () => copy(JSON.stringify(entry && result ? call : m, null, 2));
     const close = traceText('button', 'btn primary', 'Close'); close.onclick = closeModal;
     foot.append(copyButton, close); modal.appendChild(foot);
     openModal(modal, e => { if (e.key === 'Escape') closeModal(); });
     close.focus();
   }
-  function appendTraceRow(m, stick) {
-    const tb = $('#trace-table');
-    if (!tb.querySelector('thead')) tb.innerHTML = '<thead><tr><th>#</th><th>time UTC</th><th>PID / TID</th><th>cat</th><th>call</th></tr></thead><tbody></tbody>';
-    const body = tb.querySelector('tbody');
-    const tr = document.createElement('tr');
-    tr.innerHTML = `<td class="c-dim">${m.n}</td><td class="c-dim">${esc((m.timestamp || '').slice(11, 23))}</td><td class="c-dim">${esc(m.pid || '')} / ${esc(m.tid || '')}</td><td class="tcat-${esc(m.cat)}">${esc(m.cat)}</td><td><span class="trace-phase">${esc(m.phase || 'entry')}${m.invocation ? ' #'+m.invocation:''}</span> ${esc(m.call)}</td>`;
-    tr.dataset.call = m.call;
-    tr.dataset.traceN = m.n;
-    if (hasNetworkDetails(m)) {
-      const button = traceText('button', 'mini trace-inspect', 'Details');
-      button.setAttribute('aria-label', 'Inspect trace event #' + m.n);
-      button.onclick = () => openTraceDetails(m);
-      tr.lastElementChild.appendChild(button);
-      tr.ondblclick = () => openTraceDetails(m);
+  function appendTraceRow(body, call, grouped) {
+    const {entry,result} = call;
+    const m = entry || result;
+    const tr = body.insertRow();
+    const cell = (text, cls='c-dim') => {
+      const td = tr.insertCell();
+      td.className = cls;
+      td.textContent = text;
+      return td;
+    };
+    cell(grouped && entry && result ? entry.n+' / '+result.n : m.n);
+    cell((m.timestamp || '').slice(11,23));
+    cell((m.pid || '')+' / '+(m.tid || ''));
+    cell(m.cat, 'tcat-'+m.cat);
+    if (grouped) {
+      const status = traceResult(call);
+      const td = cell(status.label, 'trace-result-'+status.kind);
+      if (result && !entry) td.title = 'Entry outside the retained window';
+      if (entry?.return_error) td.title = entry.return_error;
     }
+    const button = traceText('button', 'mini', 'Details');
+    button.setAttribute('aria-label', 'Inspect trace event #' + m.n);
+    button.onclick = () => openTraceDetails(m);
+    cell('').appendChild(button);
+    const phase = grouped ? '' : (m.phase || 'entry')+(m.invocation ? ' #'+m.invocation : '')+' · ';
+    const displayedCall = grouped && !entry && result.entry_call ? result.entry_call : m.call;
+    cell(phase+displayedCall, 'trace-call');
+    tr.dataset.call = displayedCall;
+    tr.dataset.traceN = m.n;
+    tr.ondblclick = () => openTraceDetails(m);
     if (m.caller) { tr.dataset.caller = m.caller; tr.title = (m.caller_module || '') + ' · caller ' + m.caller; }
-    body.appendChild(tr);
-    if (stick) $('#trace-scroll').scrollTop = $('#trace-scroll').scrollHeight;
   }
   function rebuildTrace() {
     refreshActivity();
     $('#trace-badge').textContent = String(traceTotal);
     if ($('#tb-trace').classList.contains('hidden')) return;
-    const query = ($('#trace-search').value || '').toLowerCase();
-    const filtered = traceRows.filter(m => traceFilter[m.cat] !== false &&
-      (!query || traceSearchText(m).includes(query)));
+    const query = $('#trace-search').value.trim().toLowerCase();
+    const grouped = $('#trace-mode').value === 'calls';
+    const filter = $('#trace-result');
+    filter.disabled = !grouped;
+    const calls = grouped ? traceCalls(traceRows) : traceRows.map(row =>
+      row.phase === 'return' ? {result:row} : {entry:row});
+    const filtered = calls.filter(call => {
+      const {entry,result} = call;
+      if (traceFilter[(entry || result).cat] === false) return false;
+      if (grouped && !window.MacdbgWorkspaceModel.matchesTraceResult(call, filter.value)) return false;
+      return !query || [entry,result].some(row => row && traceSearchText(row).includes(query));
+    });
     traceFilteredCount = filtered.length;
     const end = Math.min(traceViewEnd || filtered.length, filtered.length);
     const visible = filtered.slice(Math.max(0, end - 500), end);
     const stick = near($('#trace-scroll'));
-    $('#trace-table').innerHTML = '';
-    for (const m of visible) appendTraceRow(m, false);
-    $('#trace-badge').textContent = String(traceTotal);
-    $('#trace-window').textContent = `${visible.length ? end - visible.length + 1 : 0}–${end} of ${filtered.length} · ${traceTotal} total`;
+    const table = $('#trace-table');
+    table.replaceChildren();
+    const header = table.createTHead().insertRow();
+    const labels = ['#','Time UTC','PID / TID','Type'];
+    if (grouped) labels.push('Result');
+    for (const label of [...labels,'','Call']) header.appendChild(traceText('th','',label));
+    const body = table.createTBody();
+    for (const call of visible) appendTraceRow(body, call, grouped);
+    if (!visible.length) {
+      const td = body.insertRow().insertCell();
+      td.colSpan = header.cells.length;
+      td.className = 'empty-note';
+      td.textContent = !traceRows.length ? 'No events recorded. Configure API Trace and enable tracing before running.' :
+        'No matches. Check filters and enable return capture in Configure for supported APIs.';
+    }
+    const range = (visible.length ? end-visible.length+1 : 0)+'–'+end+' of '+filtered.length;
+    $('#trace-window').textContent = range+(grouped?' calls':' events')+' · '+traceRows.length+' of '+traceTotal+' events retained';
     $('#trace-older').disabled = end <= 500;
     $('#trace-newer').disabled = traceViewEnd == null || end >= filtered.length;
     if (stick && traceViewEnd == null) $('#trace-scroll').scrollTop = $('#trace-scroll').scrollHeight;
@@ -575,8 +661,8 @@
   function selectDisasm(addr) {
     selDisasm = addr;
     $$('#disasm .drow').forEach(r => r.classList.toggle('sel', +r.dataset.addr === addr));
-    if (!lastState || lastState.disasm_center == null) $('#disasm-status').textContent = 'selected ' + hx(addr);
-    if (workspace) workspace.selected(addr);
+    $('#disasm-status').textContent = addr==null ? '' : 'Selected '+hx(addr);
+    if (workspace && addr!=null) workspace.selected(addr);
   }
   function opAddr(rowEl, fallback) {
     const ops = rowEl.dataset.ops || '';
@@ -619,12 +705,17 @@
     modal.innerHTML = '<div class="m-head">Launch target</div><div class="m-body">'
       + '<p class="mono">' + esc(path) + '</p>'
       + '<label>Arguments<input class="m-input" id="launch-args" placeholder="Arguments, with quotes for spaces" /></label>'
+      + '<label>Working directory<input class="m-input" id="launch-cwd" placeholder="Default debugger directory"/></label>'
+      + '<details><summary>Environment · minimal by default</summary>'
+      + '<label><input type="checkbox" id="launch-inherit"/> Inherit debugger environment (may include secrets)</label>'
+      + '<label>Additional variables for this launch only<textarea id="launch-env" class="m-input" placeholder="NAME=value, one per line"></textarea></label>'
+      + '<p class="m-hint" id="launch-names"></p><p class="m-hint">These controls do not isolate files or network traffic. Profiles omit variable values. Arguments and captured output are recorded.</p></details>'
       + '<label>First stop<select class="m-input" id="launch-stop"><option value="loader">Before initializers</option><option value="entry">Main entry point</option></select></label>'
       + '<label>Launch profile<select class="m-input" id="launch-profile"><option value="manual">Manual settings</option><option value="intercept">Defeat ptrace and prompt on execution</option></select></label>'
       + '<p class="m-hint">Before initializers lets you arm early hooks before startup code runs. Main entry runs initializers first. Analysis cloak and automatic clocks require the main entry stop.</p></div>';
     const foot = el('div', 'm-foot');
     const cancel = el('button', 'btn', 'Cancel'); cancel.onclick = closeModal;
-    const values = () => ({path,args_text:$('#launch-args').value,stop_at:$('#launch-stop').value,profile:$('#launch-profile').value,setup:selectedSetup});
+    const values = () => ({path,cwd:$('#launch-cwd').value,inherit:$('#launch-inherit').checked,environment:$('#launch-env').value,args_text:$('#launch-args').value,stop_at:$('#launch-stop').value,profile:$('#launch-profile').value,setup:selectedSetup});
     const configure = el('button','btn','Analysis Setup…'+(selectedSetup.length?' ('+selectedSetup.length+')':''));
     configure.onclick=()=>{
       const draft=values();
@@ -641,11 +732,20 @@
     save.onclick = () => workspace && workspace.saveLaunch(values());
     foot.append(cancel, configure, save, launch); modal.appendChild(foot);
     openModal(modal, e => { if (e.key === 'Escape') closeModal(); });
+    $('#launch-cwd').value=preset?.cwd||'';
+    $('#launch-inherit').checked=!!preset?.inherit;
+    $('#launch-env').value=preset?.environment||'';
+    const preview=()=>{
+      const names=$('#launch-env').value.split(/\r?\n/).filter(line=>line.includes('=')).map(line=>line.split('=')[0]);
+      $('#launch-names').textContent=($('#launch-inherit').checked?'Inherited environment':'PATH, LANG')+(names.length?' + '+names.join(', '):'');
+    };
+    $('#launch-env').oninput=$('#launch-inherit').onchange=preview;
+    preview();
     $('#launch-stop').value=nextStop;
     if (preset) { $('#launch-args').value=preset.args_text||''; $('#launch-stop').value=preset.stop_at||'loader'; $('#launch-profile').value=preset.profile||'manual'; }
   }
   async function findInMemory() {
-    const v = await promptDialog({ title: 'Find in Memory', placeholder: 'ASCII text, 0x… hex, or "all:" to scan libraries', hint: 'Submit an empty search to cycle to the next hit.' });
+    const v = await promptDialog({ title: 'Find in Memory', placeholder: 'UTF-8 text, 0x… hex, or "all:" to scan libraries', hint: 'Submit an empty search to cycle to the next hit.' });
     if (v !== null) cmd('search', { text: v });
   }
 
@@ -678,7 +778,8 @@
       traceFilter[cb.closest('.tt-filter').dataset.cat] = cb.checked; traceViewEnd = null; rebuildTrace();
     });
     $$('.trace-toolbar .mini[data-act]').forEach(b => b.onclick = () => cmd(b.dataset.act));
-    $('#trace-search').placeholder = 'Filter calls / headers / bodies / PID';
+    $('#trace-mode').onchange = $('#trace-result').onchange = () => { traceViewEnd = null; rebuildTrace(); };
+    $('#trace-search').placeholder = 'Calls / bodies / PID / errno';
     $('#trace-search').oninput = () => { traceViewEnd = null; scheduleTrace(); };
     $('#trace-older').onclick = () => { traceViewEnd = Math.max(500, (traceViewEnd || traceFilteredCount) - 500); rebuildTrace(); };
     $('#trace-newer').onclick = () => { traceViewEnd = traceViewEnd + 500 >= traceFilteredCount ? null : traceViewEnd + 500; rebuildTrace(); };
@@ -721,12 +822,11 @@
 
   function selectBottomTab(name) {
     if (workspace) return workspace.showView(name);
-    $$('#bot-tabs .tab').forEach(x => x.classList.toggle('active', x.dataset.bottab === name));
     $$('.tabbody > [id^="tb-"]').forEach(panel => panel.classList.toggle('hidden', panel.id !== 'tb-' + name));
   }
 
   function selectMemTab(which) {
-    if (workspace) return workspace.selectDump(which);
+    if (workspace) return workspace.selectDump(which,true);
     $$('#mem-tabs .tab').forEach(x => x.classList.toggle('active', x.dataset.memtab === which));
     ['memory', 'stack', 'watch1', 'watch2', 'watch3'].forEach(p => $('#' + p).classList.toggle('hidden', p !== which));
     $('#mem-addrbar').classList.toggle('hidden', which !== 'memory');
@@ -830,8 +930,9 @@
     ctx.innerHTML = html;
     ctx.classList.remove('hidden');
     const w = ctx.offsetWidth, h = ctx.offsetHeight;
-    ctx.style.left = Math.min(x, window.innerWidth - w - 6) + 'px';
-    ctx.style.top = Math.min(y, window.innerHeight - h - 6) + 'px';
+    const scale = workspace?.scale() || 1;
+    ctx.style.left = Math.max(0, Math.min(x/scale, window.innerWidth/scale - w - 6)) + 'px';
+    ctx.style.top = Math.max(0, Math.min(y/scale, window.innerHeight/scale - h - 6)) + 'px';
     ctx.querySelectorAll('.cx-item').forEach(el => el.onclick = () => {
       const it = items[+el.dataset.i]; closeCtx(); if (it && it.fn) it.fn();
     });
@@ -858,6 +959,15 @@
         { label: 'Set PC to here (jump execution)', fn: () => cmd('set_pc', { addr: addr }) },
         { label: 'Run to cursor', action: 'run_to', fn: () => cmd('run_to', { addr: addr }) },
         { sep: 1 },
+        { label: 'Bookmark…', fn: () => workspace.investigation.edit('bookmark',addr) },
+        { label: 'Copy module + offset', fn: async () => {
+          const r=await analysis('investigation',{operation:'location',address:addr});
+          if(r)copy(r.module+'+'+r.offset);
+        }},
+        { label: 'Copy unslid address', fn: async () => {
+          const r=await analysis('investigation',{operation:'location',address:addr});
+          if(r)copy(r.unslid);
+        }},
         { label: 'Add / edit comment…', action: 'comment', fn: () => editComment(addr) },
         { label: 'Copy address', fn: () => copy(hx(addr)) },
         { sep: 1 },
@@ -971,14 +1081,14 @@
     on('#patch-table', e => {
       const tr = e.target.closest('tr'); if (!tr || !tr.dataset.addr) return [];
       return [{ label: 'Follow in Memory', fn: () => followMem(tr.dataset.addr) },
-      { label: 'Revert (write original bytes)', fn: () => cmd('write_mem', { addr: tr.dataset.addr, bytes: tr.dataset.orig }) },
+      { label: 'Revert (write original bytes)', fn: () => analysis('patch_action', {operation:'revert',run_id:tr.dataset.run,token:tr.dataset.patchidx}) },
       { label: 'Copy address', fn: () => copy(tr.dataset.addr) }];
     });
     on('#trace-table', e => {
       const tr = e.target.closest('tr');
       const row = tr && traceRows.find(m => String(m.n) === tr.dataset.traceN);
       return [
-        row && hasNetworkDetails(row) ? { label: 'Inspect network capture', fn: () => openTraceDetails(row) } : null,
+        row ? { label: 'Inspect call and return', fn: () => openTraceDetails(row) } : null,
         tr && tr.dataset.call ? { label: 'Copy this call', fn: () => copy(tr.dataset.call) } : null,
         row ? { label: 'Copy complete event JSON', fn: () => copy(JSON.stringify(row, null, 2)) } : null,
         tr && tr.dataset.caller ? { label: 'Follow caller in Disassembly', fn: () => cmd('follow_disasm', { addr: tr.dataset.caller }) } : null,
@@ -1000,9 +1110,9 @@
 
   // context-menu action helpers (dialogs)
   async function editComment(addr) {
-    const cur = commentAt(addr);
+    const cur = commentAt(addr), run_id=lastState.run_id;
     const t = await promptDialog({ title: 'Comment @ ' + hx(addr), value: cur, placeholder: 'comment (empty to clear)' });
-    if (t !== null) cmd('comment', { addr: addr, text: t });
+    if (t !== null) cmd('comment', { addr: addr, text: t, run_id });
   }
   function commentAt(addr) {
     const rows = (lastState && lastState.disasm) || [];
@@ -1338,7 +1448,11 @@
   //  ui action relay (native menu → dialog)
   // ===========================================================================
   function handleUiAction(action, message = {}) {
+    if (workspace && action === 'zoom') return workspace.zoomBy(message.step);
     if (workspace && action === 'view') return workspace.showView(message.view);
+    if (action === 'return_pc') return cmd('snap_pc');
+    if (workspace && action === 'toggle_sidebar') return $('#sidebar-toggle').click();
+    if (workspace && action === 'focus_view') return $('#focus-view').click();
     if (action === 'fork_setup') return setup.open({section:'Processes'});
     if (action === 'lldb_palette') return openLLDBPalette();
     if (action === 'launch') return openLaunch(message.path);
@@ -1356,6 +1470,15 @@
     return false;
   }
   function wireKeys() {
+    // Keep zoom available in dialogs and inline editors as well as CPU panes.
+    window.addEventListener('keydown', e => {
+      const step = window.MacdbgWorkspaceModel.zoomShortcut(e);
+      if (!workspace || step === null) return;
+      e.preventDefault();
+      e.stopPropagation();
+      closeCtx();
+      workspace.zoomBy(step);
+    }, true);
     document.addEventListener('keydown', e => {
       // ⌘/Ctrl+C copies the current text selection (the native Edit menu is off)
       if ((e.metaKey || e.ctrlKey) && (e.key === 'c' || e.key === 'C')) {
@@ -1391,14 +1514,23 @@
     return {m,body,foot};
   }
   function renderAnalysis(st) {
+    $('#context-label').textContent=st.thread_id?'TID '+st.thread_id+' · '+(st.frame_index?'Inspecting #'+st.frame_index+' · live PC '+hx(st.pc):'Live #0'):'';
+    $('#context-live').classList.toggle('hidden',!st.frame_index);
+    $('#context-live').onclick=()=>inspectContext(st.thread_id);
+    $('#activity-export').disabled=!st.run_id;
+    $('#notes-open').disabled=!st.run_id;
+    const coverage=st.scan||{};
+    $('#scan-coverage').textContent=coverage.reason?'Last scan · PID '+coverage.pid+' · stop '+coverage.stop_id+' · '+coverage.bytes_scanned.toLocaleString()+' bytes · '+coverage.reason+' · '+coverage.skipped_regions+' skipped · '+coverage.read_errors+' errors':'';
+    const warning=(st.restart_warnings||[]).join(' ');
+    $('#run-warning').textContent=warning||(st.simulation?'Network simulation active':'');
+    $('#run-warning').title=warning;
+    $('#strings-rescan').onclick=()=>cmd('scan_strings',{encoding:$('#string-encoding').value});
     $('#stop-explanation').textContent = st.stop ? st.stop.text.replace(/^\[stop\] /,'')
       : st.process_state === 'running' ? 'Running' : st.process_state === 'exited' ? 'Exited · code '+st.exit_code : 'No stopped process';
     if (st.before_initializers) $('#stop-explanation').textContent = 'Before initializers — arm startup defenses or queue entry defenses';
     else if (st.at_entry) $('#stop-explanation').textContent = 'Main entry · ' + hx(st.pc) + ' · ready to configure or continue';
     else if (st.stop && st.stop.thread_id) $('#stop-explanation').textContent += ' · thread ' + st.stop.thread_id;
     $('#continue-entry').classList.toggle('hidden', !st.before_initializers);
-    $('#nav-back').disabled = !(st.navigation || {}).back;
-    $('#nav-forward').disabled = !(st.navigation || {}).forward;
     $('#defense-summary').textContent = st.has_process && !['detached','exited'].includes(st.process_state)
       ? 'Analysis Setup · '+window.MacdbgSetup.readiness(st) : 'Analysis Setup';
     refreshActivity();
@@ -1413,10 +1545,21 @@
     $('#memory-width').value = String(st.memory_width || 16);
   }
   async function refreshRegions() {
-    const result = await analysis('memory_map'); if (!result) return;
+    const run_id=lastState?.run_id;
+    const result = await analysis('memory_map'); if (!result || run_id!==lastState?.run_id) return;
     $('#regions-table').innerHTML = '<thead><tr><th>Base</th><th>Size</th><th>Access</th><th>Image / actions</th></tr></thead><tbody>'
-      + result.regions.map((r,i) => `<tr data-region="${i}"><td>${hx(r.base)}</td><td>${hx(r.size)}</td><td>${esc(r.permissions)}</td><td><span class="region-name" title="${esc(r.name || 'anonymous')}">${esc(r.name || 'anonymous')}</span> <button class="mini" data-memory="${i}">Inspect</button>${r.protection & 4 ? ` <button class="mini" data-guard="${i}">Break on first execution</button> <button class="mini" data-svc="${i}" title="Scan the first 256 KiB of this live region; use hardware breakpoints">Scan inline syscalls</button>`:''}</td></tr>`).join('')+'</tbody>';
+      + result.regions.map((r,i) => `<tr data-region="${i}"><td>${hx(r.base)}</td><td>${hx(r.size)}</td><td>${esc(r.permissions)}</td><td><span class="region-name" title="${esc(r.name || 'anonymous')}">${esc(r.name || 'anonymous')}</span> <button class="mini" data-memory="${i}">Inspect</button> ${r.protection & 1 ? `<button class="mini" data-find-region="${i}">Find</button> <button class="mini" data-region-strings="${i}">Strings</button>`:''} ${r.protection & 4 ? ` <button class="mini" data-guard="${i}">Break on first execution</button> <button class="mini" data-svc="${i}" title="Scan the first 256 KiB of this live region; use hardware breakpoints">Scan inline syscalls</button>`:''}</td></tr>`).join('')+'</tbody>';
     $$('[data-memory]', $('#regions-table')).forEach(b => b.onclick = () => followMem(result.regions[+b.dataset.memory].base));
+    $$('[data-find-region]').forEach(b=>b.onclick=async()=>{
+      const r=result.regions[+b.dataset.findRegion];
+      const text=await promptDialog({title:'Search '+hx(r.base)+' – '+hx(r.end),placeholder:'UTF-8 text or 0x… hex'});
+      if(text)cmd('search',{addr:r.base,size:r.size,text,run_id});
+    });
+    $$('[data-region-strings]').forEach(b=>b.onclick=()=>{
+      const r=result.regions[+b.dataset.regionStrings];
+      workspace.showView('strings');
+      cmd('scan_strings',{addr:r.base,size:r.size,encoding:$('#string-encoding').value,run_id});
+    });
     $$('[data-svc]', $('#regions-table')).forEach(b => b.onclick = async () => { const r = result.regions[+b.dataset.svc]; const scan = await analysis('scan_syscalls',{addr:r.base,size:Math.min(r.size,256*1024)}); if (scan) appendConsole('Live syscall scan: '+scan.sites+' sites in '+scan.bytes_scanned+' bytes',false); });
     $$('[data-guard]', $('#regions-table')).forEach(b => b.onclick = async () => { b.disabled = true; await analysis('execution_guard',{addr:result.regions[+b.dataset.guard].base}); await refreshRegions(); });
   }
@@ -1480,8 +1623,6 @@
   function wireAnalysis() {
     $('#continue-entry').onclick = () => cmd('continue_entry');
     $('#defense-summary').onclick = openDefenses;
-    $('#nav-back').onclick = () => cmd('navigate_history',{direction:'back'});
-    $('#nav-forward').onclick = () => cmd('navigate_history',{direction:'forward'});
     $('#memory-width').onchange = () => cmd('view_options',{memory_width:+$('#memory-width').value});
     $('#snapshot-memory').onclick = snapshotMemory; $('#compare-memory').onclick = compareMemory;
     $('#refresh-regions').onclick = refreshRegions;
@@ -1492,7 +1633,21 @@
   }
 
   // ---- boot ----------------------------------------------------------------
+  function captureTool(name) {
+    if (name==='activity') return {activity:activity.capture()};
+    if (name==='trace') return {end:traceViewEnd,categories:{...traceFilter}};
+    return {};
+  }
+  function restoreTool(item) {
+    if(item.activity)activity.restore(item.activity);
+    if(item.categories){
+      traceViewEnd=item.end;
+      Object.assign(traceFilter,item.categories);
+      $$('.tt-filter input').forEach(cb=>cb.checked=traceFilter[cb.closest('.tt-filter').dataset.cat]);
+    }
+  }
   function boot() {
+    window.MacdbgShell.build();
     setup = window.MacdbgSetup.create({cmd,open:openModal,close:closeModal,state:()=>lastState,
       identity:openIdentityProfile,timing:openTimingRules,target:()=>$('#menu-target').textContent});
     const canFollow = pid => lastState?.process_state === 'stopped' && (!pid || Number(pid) === lastState.process_id);
@@ -1505,7 +1660,7 @@
     wireChrome();
     wireKeys();
     wireAnalysis();
-    workspace = window.MacdbgWorkspace.create({cmd,cmdSync,copy,esc,hx,analysis,analysisDialog,promptDialog,closeModal,
+    workspace = window.MacdbgWorkspace.create({cmd,cmdSync,copy,esc,hx,captureTool,restoreTool,analysis,analysisDialog,promptDialog,closeModal,
       state:()=>lastState,selected:()=>selDisasm,select:selectDisasm,doAct,editComment,findInMemory,focusGoto,
       openDefenses,chooseTarget,openLaunch,refreshActivity,refreshRegions,rebuildTrace,rawPalette:openLLDBPalette,
       recenter:()=>{const row=$('#disasm .drow[data-addr="'+(selDisasm==null?(lastState&&lastState.pc):selDisasm)+'"]');if(row&&row.offsetParent!==null)row.scrollIntoView({block:'center'});},

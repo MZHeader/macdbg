@@ -138,6 +138,12 @@ def _cmd_start_locked(ns, name: str, sdir: str) -> int:
     repo_root = os.path.dirname(os.path.dirname(here))
     argv = [sys.executable, "-m", "macdbg.agent.server", "--session-dir", sdir]
     argv += ["--stop-at", getattr(ns, "stop_at", "entry")]
+    if getattr(ns, 'inherit_env', False):
+        argv.append('--inherit-env')
+    if getattr(ns, 'cwd', None):
+        argv += ['--cwd', ns.cwd]
+    for entry in getattr(ns, 'env', []):
+        argv += ['--env', entry]
     if ns.attach is not None:
         argv += ["--attach", str(ns.attach)]
     elif ns.program:
@@ -339,6 +345,9 @@ def main() -> int:
     sp.add_argument("args", nargs=argparse.REMAINDER)
     sp.add_argument("--attach", type=int, default=None)
     sp.add_argument("--session", default=None, help="session name (default: auto-generated)")
+    sp.add_argument('--cwd', help='Target working directory')
+    sp.add_argument('--env', action='append', default=[], help='Set target NAME=value (repeatable)')
+    sp.add_argument('--inherit-env', action='store_true', help='Inherit the debugger environment')
     sp.add_argument("--boot-timeout", type=float, default=30.0)
     sp.add_argument("--stop-at", choices=("entry", "loader"), default="entry",
                     help="loader stops before initializers; entry advances to main")

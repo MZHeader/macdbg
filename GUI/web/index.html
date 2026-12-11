@@ -4,12 +4,14 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>macdbg</title>
-<link rel="stylesheet" href="styles.css" /><link rel="stylesheet" href="workspace.css" />
+<link rel="stylesheet" href="styles.css" /><link rel="stylesheet" href="workspace.css" /><link rel="stylesheet" href="shell.css" />
 </head>
 <body>
   <div id="app">
     <!-- Toolbar (the native window supplies the menu bar) -->
     <div class="toolbar">
+      <button id="sidebar-toggle" class="tb" title="Collapse sidebar" aria-label="Collapse sidebar" aria-controls="sidebar" aria-expanded="true"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></svg></button>
+      <span class="tb-sep"></span>
       <button class="tb" data-act="open" title="Open target"><svg viewBox="0 0 24 24"><path d="M4 5h6l2 2h8v11H4z"/></svg></button>
       <button class="tb" data-act="attach" title="Attach to process"><svg viewBox="0 0 24 24"><path d="M13 3a4 4 0 0 0-4 4v6a2 2 0 0 0 4 0V7h2v6a4 4 0 0 1-8 0V7a6 6 0 0 1 12 0v8h-2V7a4 4 0 0 0-4-4z"/></svg></button>
       <span class="tb-sep"></span>
@@ -30,7 +32,7 @@
         <input id="goto" placeholder="Go to address / symbol / expression…  (⌘G)" spellcheck="false" autocomplete="off" />
       </div>
       <span class="tb-sep"></span>
-      <button class="tb tb-wide" id="tb-tracer" data-act="trace_toggle" title="Toggle tracer"><svg viewBox="0 0 24 24"><path d="M3 12h4l3 8 4-16 3 8h4" fill="none" stroke="currentColor" stroke-width="2"/></svg><em>API Trace <b id="tracer-state">off</b></em></button>
+      <button class="tb tb-wide" id="tb-tracer" data-act="trace_toggle" title="Toggle tracer"><svg viewBox="0 0 24 24"><path d="M3 12h4l3 8 4-16 3 8h4" fill="none" stroke="currentColor" stroke-width="2"/></svg><em id="tracer-state">Start trace</em></button>
       <button class="tb" id="tb-scope" data-act="trace_scope" title="Cycle trace scope"><em class="mono" id="scope-label">balanced</em></button>
       <span class="tb-sep"></span>
       <div class="tb-target" title="current target">
@@ -39,33 +41,45 @@
       </div>
     </div>
 
-    <div class="analysis-strip">
-      <span id="stop-explanation">Open a target to begin</span>
-      <button class="mini hidden" id="pending-review">Review decision</button><button class="mini hidden" id="continue-entry">Continue to entry</button>
-      <button class="mini" id="defense-summary" title="Analysis Setup">Analysis Setup</button>
-    </div>
-
-<nav class="workspace-nav" aria-label="Workspace">
-      <div id="bot-tabs" class="tabstrip">
-        <button class="tab active" data-bottab="cpu">CPU</button>
-        <button class="tab" data-bottab="activity">Activity</button>
-        <button class="tab" data-bottab="history">History</button>
-      </div>
-      <details id="navigator"><summary>Navigator</summary><div class="navigator-list">
-        <button data-bottab="breakpoints">Breakpoints</button><button data-bottab="threads">Threads</button>
-        <button data-bottab="callstack">Call stack</button><button data-bottab="modules">Modules</button>
-        <button data-bottab="regions">Memory map</button><button data-bottab="strings">Strings</button>
-        <button data-bottab="patches">Patches</button><button data-bottab="environment">Environment</button>
-        <button data-bottab="trace">API Trace <span id="trace-badge">0</span></button>
-      </div></details>
-      <span id="current-tool"></span><span class="head-spacer"></span>
-      <button class="mini" id="actions-button">Actions</button><button class="mini" id="recent-button">Recent</button><button class="mini" id="settings-button">Settings</button>
-    </nav>
+    <div id="workbench">
+      <nav id="sidebar" aria-label="Workspace">
+        <div class="side-scroll scroll" id="views"></div>
+        <div class="side-footer">
+          <button id="recent-button" class="side-item" title="Recent targets" aria-label="Recent targets"><span>Recent</span></button>
+          <button id="settings-button" class="side-item" title="Workspace settings" aria-label="Workspace settings"><span>Settings</span></button>
+        </div>
+      </nav>
+      <div id="stage">
+        <div class="location-bar">
+          <button id="nav-back" class="icon-button" title="Back" aria-label="Back" disabled></button>
+          <button id="nav-forward" class="icon-button" title="Forward" aria-label="Forward" disabled></button>
+          <div id="breadcrumbs" aria-label="Navigation path"></div>
+          <div id="where" aria-label="Code location">
+            <span id="image-kind"></span>
+            <span id="image-name"></span>
+            <span id="function-name" class="mono"></span>
+            <span id="browse-address" class="mono"></span>
+          </div>
+          <span id="thread-context"></span>
+          <button id="return-pc" class="mini" title="Return to current instruction">Return to PC</button>
+          <button id="focus-view" class="icon-button" title="Focus view" aria-label="Focus view"></button>
+        </div>
+        <div class="analysis-strip">
+          <span id="stop-explanation">Open a target to begin</span>
+          <span id="run-warning" role="status"></span>
+          <button class="mini hidden" id="pending-review">Review decision</button>
+          <button class="mini hidden" id="continue-entry">Continue to entry</button>
+          <button class="mini" id="defense-summary" title="Analysis Setup">Analysis Setup</button>
+          <button class="mini" id="actions-button">Actions</button>
+        </div>
     <div id="main"><div id="cpu-workspace"><div id="cpu-left"><section class="panel panel-disasm col-left" data-pane="disasm">
           <header class="panel-head">
             <span class="dot"></span> Disassembly
             <span class="head-sub mono" id="disasm-status"></span>
-            <span class="head-spacer"></span><button class="mini" data-bottab="graph">Graph</button><button class="mini" data-bottab="references">References</button><button class="mini" data-bottab="symbols">Symbols</button><button class="mini" id="nav-back" title="Previous location">←</button><button class="mini" id="nav-forward" title="Next location">→</button>
+            <span class="head-spacer"></span>
+            <button class="mini" id="toggle-bytes" aria-pressed="true">Bytes</button>
+            <button class="mini" data-bottab="graph">Graph</button>
+            <button class="mini" data-bottab="references">References</button>
           </header>
           <div class="disasm scroll" id="disasm" tabindex="0"></div>
         <div id="instruction-info" class="instruction-info">Select an instruction for details.</div></section><div class="workspace-split horizontal" data-drag="top"></div><section class="panel panel-mem">
@@ -93,13 +107,26 @@
             <div class="hexview scroll hidden" id="watch2" data-pane="watch2" data-slot="2"></div>
             <div class="hexview scroll hidden" id="watch3" data-pane="watch3" data-slot="3"></div>
           </section></div><div class="workspace-split vertical" data-drag="left"></div><div id="cpu-right"><section class="panel panel-regs" data-pane="regs">
-            <header class="panel-head"><span class="dot"></span> Registers</header>
+            <header class="panel-head"><span class="dot"></span> Registers<span id="context-label"></span><span class="head-spacer"></span><button class="mini hidden" id="context-live">Frame 0</button></header>
             <div id="pinned-regs" class="pinned-regs"></div>
             <div class="regs scroll" id="regs"></div>
             <div class="flags" id="flags"></div>
           </section><section class="panel panel-stack"><header class="panel-head">Stack <span class="head-sub">pointers · offsets from SP</span></header><div class="hexview scroll" id="stack" data-pane="stack"></div></section></div></div><div id="tool-workspace" class="hidden"><section class="panel panel-tabs">
 
           <div class="tabbody">
+<section id="tb-runs" class="tool-browser hidden">
+  <div class="view-toolbar">
+    <label for="run-left">Baseline</label><select id="run-left"></select>
+    <label for="run-right">Compare</label><select id="run-right"></select>
+    <button class="mini" id="run-refresh">Refresh</button>
+    <button class="mini" id="run-export" disabled>Export comparison run</button>
+  </div>
+  <div class="m-hint">Counts include recorded attempts and debugger interventions. Different capture settings can change counts. Exports include raw evidence and may contain sensitive data.</div>
+  <div class="view-toolbar"><span id="run-summary" role="status"></span><span class="head-spacer"></span>
+    <button class="mini" id="run-previous" disabled>Previous</button><button class="mini" id="run-next" disabled>Next</button>
+  </div>
+  <div class="scroll"><table class="grid"><thead><tr><th>Source</th><th>Outcome</th><th>Observation</th><th>Baseline</th><th>Compare</th></tr></thead><tbody id="run-changes"></tbody></table></div>
+</section>
 <div id="tb-history" class="tool-browser hidden"></div>
 <div id="tb-environment" class="tool-browser hidden"></div>
 <div id="tb-symbols" class="tool-browser hidden"><div class="view-toolbar"><select id="symbol-module" aria-label="Symbol module"></select><input id="symbol-search" placeholder="Search symbols…"/><button class="mini" id="symbol-more">More symbols</button><span id="symbol-count" class="m-hint"></span></div><div class="scroll"><table class="grid" id="symbol-table"></table></div></div>
@@ -110,12 +137,12 @@
             <div class="table-wrap scroll hidden" id="tb-callstack" data-pane="callstack"><table class="grid" id="cs-table"></table></div>
             <div class="table-wrap scroll hidden" id="tb-threads" data-pane="threads"><table class="grid" id="th-table"></table></div>
             <div class="table-wrap scroll hidden" id="tb-modules" data-pane="modules"><table class="grid" id="mod-table"></table></div>
-            <div class="table-wrap scroll hidden" id="tb-strings" data-pane="strings"><table class="grid" id="str-table"></table></div>
+            <div class="table-wrap scroll hidden" id="tb-strings" data-pane="strings"><div class="view-toolbar"><select id="string-encoding" aria-label="Live string encoding"><option value="utf8">UTF-8</option><option value="utf16">UTF-16 LE</option><option value="both">Both encodings</option></select><button class="mini" id="strings-rescan">Scan live strings</button><span class="m-hint" id="scan-coverage"></span></div><table class="grid" id="str-table"></table></div>
             <div class="table-wrap scroll hidden" id="tb-patches" data-pane="patches"><table class="grid" id="patch-table"></table><h4>UI edit history</h4><table class="grid" id="edit-table"></table></div>
             <section class="tool-browser hidden" id="tb-activity">
               <div class="view-toolbar"><input id="activity-query" type="search" aria-label="Filter activity" placeholder="Filter activity by command, category, PID or thread"/>
                 <select id="activity-kind" aria-label="Activity outcome"><option value="">All outcomes</option></select>
-                <button class="mini" data-bottab="trace">Inspect API Trace</button></div><div class="activity-paging"><span id="activity-count"></span><button id="activity-newer" class="mini">Newer</button><button id="activity-older" class="mini">Older</button></div>
+                <button class="mini" id="activity-export">Export investigation</button><button class="mini" data-bottab="trace">Inspect API Trace</button></div><div class="activity-paging"><span id="activity-count"></span><button id="activity-newer" class="mini">Newer</button><button id="activity-older" class="mini">Older</button></div>
               <div class="activity-layout"><div class="scroll"><table class="grid"><thead><tr><th>Time UTC</th><th>Outcome</th><th>Event</th></tr></thead><tbody id="activity-rows"></tbody></table></div>
                 <aside class="scroll" id="activity-detail" aria-label="Selected event"></aside></div>
             </section>
@@ -135,7 +162,18 @@
                 <label class="tt-filter" data-cat="PROC"><input type="checkbox" checked> <b class="cat-PROC">PROC</b></label>
                 <button class="mini" data-act="trace_clear">Clear</button>
               </div>
-              <div class="trace-toolbar"><button class="mini" id="trace-older">Earlier</button><button class="mini" id="trace-newer">Later</button><button class="mini" id="trace-export">Export JSONL</button><span id="trace-window" class="mono head-sub">API entry events · latest 2,000 in view; export keeps the full trace</span></div>
+              <div class="trace-toolbar">
+                <select id="trace-mode" class="mini" aria-label="Trace view">
+                  <option value="calls">Calls</option><option value="events">Raw events</option>
+                </select>
+                <select id="trace-result" class="mini" aria-label="Filter by return observation">
+                  <option value="all">All results</option><option value="returned">With return</option>
+                  <option value="error">Reported errno</option><option value="missing">Without return</option>
+                  <option value="unavailable">Capture unavailable</option>
+                </select>
+                <button class="mini" id="trace-older">Earlier</button><button class="mini" id="trace-newer">Later</button>
+                <button class="mini" id="trace-export">Export JSONL</button><span id="trace-window" class="mono head-sub"></span>
+              </div>
               <div class="table-wrap scroll" id="trace-scroll"><table class="grid" id="trace-table"></table></div>
             </div>
           </div>
@@ -149,13 +187,17 @@
           </div>
         </section>
 
+      </div>
+    </div>
     <div class="keybar" id="keybar"></div>
 
     <!-- Status bar -->
     <div class="statusbar">
       <button id="cancel-scan" class="mini hidden">Cancel memory scan</button>
       <div class="st st-state"><span class="st-dot"></span><span id="st-msg">starting…</span></div>
+      <div class="st mono" id="status-target"></div>
       <div class="st-spacer"></div>
+      <div class="st" id="status-trace"></div>
       <div class="st mono" id="st-addr"></div>
       <div class="st mono" id="st-triple"></div>
       <div class="st mono" id="st-time">00:00:00</div>
@@ -165,6 +207,6 @@
     <div id="ctxmenu" class="ctxmenu hidden"></div>
     <div id="modal-backdrop" class="modal-backdrop hidden"></div>
   </div>
-  <script src="workspace-model.js"></script><script src="advanced.js"></script><script src="workspace.js"></script><script src="setup.js"></script><script src="activity.js"></script><script src="app.js"></script>
+  <script src="workspace-model.js"></script><script src="investigation.js"></script><script src="advanced.js"></script><script src="shell.js"></script><script src="workspace.js"></script><script src="setup.js"></script><script src="activity.js"></script><script src="app.js"></script>
 </body>
 </html>

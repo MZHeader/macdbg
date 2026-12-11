@@ -2,7 +2,7 @@
 from collections import OrderedDict
 import hashlib
 import os
-import re
+from itertools import islice
 import uuid
 
 import lldb
@@ -11,8 +11,8 @@ from .return_hooks import ReturnHooks
 
 
 def strings(data, base=0):
-    return [{'addr':hex(base+m.start()), 'text':m.group().decode('ascii')}
-            for m in re.finditer(rb'[\x20-\x7e]{5,}', data)][:4096]
+    from .scanning import strings as decode_strings
+    return list(islice(decode_strings(data, base, encoding='both'), 4096))
 
 
 class MemoryAnalysis:
@@ -67,6 +67,8 @@ class MemoryAnalysis:
         self.sequence += 1
         record = {'id':self.sequence, 'addr':address, 'size':len(data), 'requested':size,
                   'label':str(label)[:100], 'data':data, 'strings':strings(data,address)}
+        if hasattr(self.debugger.process, 'GetStopID'):
+            record.update(pid=self.debugger.process.GetProcessID(), stop_id=self.debugger.process.GetStopID())
         self.snapshots[self.sequence] = record
         while len(self.snapshots) > 8:
             self.snapshots.popitem(last=False)
@@ -76,7 +78,7 @@ class MemoryAnalysis:
     def summary(record):
         return {key:value for key,value in record.items() if key != 'data'}
 
-    def compare(self, snapshot_id):
+    def compare(self, snapshot_id, *, include_bytes=False):
         if not self.debugger.process or self.debugger.process.GetState() != lldb.eStateStopped:
             raise ValueError('pause the target before comparing memory')
         old = self.snapshots.get(snapshot_id)
@@ -84,17 +86,33 @@ class MemoryAnalysis:
             raise ValueError('snapshot expired or does not exist')
         new = self.debugger.read_memory(old['addr'], old['size'])
         changes, changed = [], 0
-        for offset in range(0, max(len(new),len(old['data'])), 16):
-            before, after = old['data'][offset:offset+16], new[offset:offset+16]
+        # A missing tail is unavailable evidence, not a write.
+        for offset in range(0, len(new), 16):
+            before, after = old['data'][offset:min(offset+16,len(new))], new[offset:offset+16]
             changed += sum(a != b for a,b in zip(before,after)) + abs(len(before)-len(after))
             if before != after and len(changes) < 512:
                 changes.append({'addr':hex(old['addr']+offset), 'before':before.hex(' '), 'after':after.hex(' ')})
-        before = {(s['addr'],s['text']) for s in old['strings']}
+        visible = old['strings'] if len(new) == old['size'] else strings(old['data'][:len(new)],old['addr'])
+        before = {(s['addr'],s['text']) for s in visible}
         after = {(s['addr'],s['text']) for s in strings(new,old['addr'])}
-        return {'id':snapshot_id, 'changed_bytes':changed, 'changes':changes,
-                'complete':len(new)==old['size'], 'display_limit':512,
+        return {**({'original_hex':old['data'].hex(), 'current_hex':new.hex()} if include_bytes else {}),
+                'id':snapshot_id, 'changed_bytes':changed, 'changes':changes,
+                'complete':len(new)==old['size']==old['requested'], 'display_limit':512,
                 'strings_added':[{'addr':a,'text':t} for a,t in sorted(after-before)],
                 'strings_removed':[{'addr':a,'text':t} for a,t in sorted(before-after)]}
+
+    def export_changes(self, snapshot_id):
+        from .investigation import save_json
+        from pathlib import Path
+        diff = self.compare(snapshot_id, include_bytes=True)
+        old = self.snapshots[snapshot_id]
+        if not diff['current_hex']:
+            raise ValueError('Current snapshot is unreadable')
+        path = Path(self.debugger._dumps_dir()) / ('memory-' + uuid.uuid4().hex + '.json')
+        save_json(path, {**diff, 'run_id': self.debugger.run.id,
+                         'stop_id': self.debugger.process.GetStopID(), 'baseline': self.summary(old)})
+        self.debugger.record_event('MEMORY', 'Snapshot comparison exported', artifact='artifacts/'+path.name)
+        return {'path': str(path), 'changed_bytes': diff['changed_bytes']}
 
     def enable(self):
         if self.enabled:
@@ -163,7 +181,7 @@ class MemoryAnalysis:
                 with open(path,'wb') as file:
                     file.write(data)
                 details = {'pc':row['base'], 'region':row, 'snapshot':snapshot['id'],
-                           'path':path, 'captured_bytes':len(data), 'truncated':len(data)<row['size']}
+                           'path':path, 'sha256':digest, 'artifact':'artifacts/'+os.path.basename(path), 'captured_bytes':len(data), 'truncated':len(data)<row['size']}
                 if old is not None:
                     previous_path = path + '.before'
                     with open(previous_path,'wb') as file:

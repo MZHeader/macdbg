@@ -27,6 +27,26 @@ class WorkspaceIntegrationTests(unittest.TestCase):
         self.assertTrue(any('1122334455667788' in line for line in info['lines']),info)
         self.assertFalse(self.ws.command('instruction',{'address':hex(address+4)})['live'])
 
+    def test_view_navigation_keeps_pc_and_rejects_stale_stops(self):
+        from GUI.server.engine import Engine
+        e = Engine(str(FIXTURE_DIR/'ui_fixture'), [])
+        e.start()
+        self.addCleanup(e.shutdown)
+        before = e._run_sync(e._build_state)
+        self.assertEqual(before['code_location']['kind'], 'target')
+        self.assertEqual(before['code_location']['symbol'], 'main')
+        dest = e._run_sync(e.workspace.address, 'ui_marker')
+        memory = e._run_sync(e.workspace.address, 'ui_buffer')
+        args = dict(center=dest, memory=memory, token=1, run_id=before['run_id'], stop_id=before['stop_id'])
+        self.assertTrue(e.command('restore_view', args)['ok'])
+        after = e._run_sync(e._build_state)
+        self.assertEqual(after['pc'], before['pc'])
+        self.assertEqual(after['code_location']['symbol'], 'ui_marker')
+        self.assertEqual(after['memory']['follow'], memory)
+        self.assertFalse(e.command('restore_view', dict(args, run_id='other'))['ok'])
+        self.assertFalse(e.command('restore_view', dict(args, stop_id=0))['ok'])
+        self.assertEqual(e._run_sync(e.dbg.pc), before['pc'])
+
     def test_editor_preserves_settings_and_hardware_type_and_protects_internal_hooks(self):
         result = self.ws.command('breakpoint_save',{'expression':'ui_marker','kind':'hardware','condition':'$x0 == 0','commands':['register read x0'],'ignore':2})
         bp = result['rows'][0]

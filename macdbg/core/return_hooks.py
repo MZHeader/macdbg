@@ -18,7 +18,7 @@ class ReturnHooks:
         self.pending.clear()
         self.retired.clear()
 
-    def arm(self, frame, payload):
+    def arm(self, frame, payload, go=False):
         if len(self.pending) >= self.limit:
             raise RuntimeError('pending return observation limit reached')
         address = frame.FindRegister('lr').GetValueAsUnsigned()
@@ -26,10 +26,17 @@ class ReturnHooks:
             raise RuntimeError('return address unavailable')
         bp = self.debugger.create_hardware_breakpoint_by_address(address)
         tid = frame.GetThread().GetThreadID()
-        bp.SetThreadID(tid)
+        goroutine = frame.FindRegister('x28').GetValueAsUnsigned() if go else 0
+        high = self.debugger.read_memory(goroutine + 8, 8) if goroutine else b''
+        if go and (not goroutine or len(high) != 8):
+            self.debugger.delete_breakpoint(bp.GetID())
+            raise RuntimeError('Go goroutine stack identity unavailable')
+        if not go:
+            bp.SetThreadID(tid)
         self.sequence += 1
         self.pending[bp.GetID()] = dict(tid=tid, sp=frame.FindRegister('sp').GetValueAsUnsigned(),
-            address=address, payload=payload, invocation=self.sequence)
+            address=address, payload=payload, invocation=self.sequence, goroutine=goroutine,
+            stack_offset=int.from_bytes(high, 'little') - frame.FindRegister('sp').GetValueAsUnsigned() if go else None)
         return self.sequence
 
     def consume(self, thread):
@@ -39,8 +46,15 @@ class ReturnHooks:
         pc, sp = frame.GetPC(), frame.FindRegister('sp').GetValueAsUnsigned()
         # Match our ownership, not just LLDB's list: different logical return
         # hooks can share a single hardware site on different threads.
-        matches = [(bid, item) for bid, item in self.pending.items()
-                   if item['tid'] == thread.GetThreadID() and item['address'] == pc and item['sp'] == sp]
+        def owner(item):
+            if not item.get('goroutine'):
+                return item['tid'] == thread.GetThreadID() and item['sp'] == sp
+            goroutine = frame.FindRegister('x28').GetValueAsUnsigned()
+            if goroutine != item['goroutine']:
+                return False
+            high = self.debugger.read_memory(goroutine + 8, 8)
+            return len(high) == 8 and int.from_bytes(high, 'little') - sp == item['stack_offset']
+        matches = [(bid, item) for bid, item in self.pending.items() if item['address'] == pc and owner(item)]
         if not matches:
             return []
         self.retired = {bid for bid, _ in matches}

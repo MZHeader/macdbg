@@ -28,6 +28,7 @@ except ImportError as e:
         "Could not import lldb. Run via ./agent.sh (which sets PYTHONPATH=$(lldb -P))."
     ) from e
 
+from ..core import investigation
 from ..core.debugger import Debugger
 from ..core.disasm import disasm_around
 from ..core.registers import collect as collect_regs
@@ -96,8 +97,8 @@ class AgentSession:
         self.dbg.launch_stop = stop_at
         self.tracer = Tracer()
         self.tracer.debugger = self.dbg
-        self.dbg.extra_hardware_bp_ids = lambda: self.tracer.hardware_bp_ids | self.dbg.memory_analysis.returns.ids()
-        self.trace_log = TraceLog(lambda: self.dbg._dumps_dir())
+        self.dbg.extra_hardware_bp_ids = lambda: self.tracer.hardware_bp_ids | self.dbg.memory_analysis.returns.ids() | self.dbg.offline_network.returns.ids()
+        self.trace_log = TraceLog(self.dbg.log_directory)
         self._trace_count = 0
         self._console: List[str] = []
         self._pending: Optional[dict] = None
@@ -130,8 +131,8 @@ class AgentSession:
                         "[state] loaded sha={}... ({} bp(s), {} comment(s), "
                         "{} bookmark(s), {} patch(es), {} watch(es))".format(
                             self.dbg.state.sha256[:12], restored,
-                            len(self.dbg.state.comments),
-                            len(self.dbg.state.bookmarks),
+                            self.dbg.state.note_count('comment'),
+                            self.dbg.state.note_count('bookmark'),
                             len(self.dbg.state.patches),
                             len(self.dbg.state.watches),
                         )
@@ -158,6 +159,7 @@ class AgentSession:
         if save:
             try:
                 self.dbg.save_state(self._hidden_bp_ids())
+                investigation.checkpoint(self.dbg, self.tracer)
             except Exception:
                 pass
         try:
@@ -365,13 +367,29 @@ class AgentSession:
             return self.cmd_read_memory(_int_arg(args["addr"]), _int_arg(args["size"]))
         if cmd == "write_memory":
             data = bytes.fromhex(args["hex"])
-            ok, msg = self.dbg.write_memory(_int_arg(args["addr"]), data)
+            address = _int_arg(args["addr"])
+            before = self.dbg.read_memory(address, len(data))
+            ok, msg = self.dbg.write_memory(address, data)
+            if ok:
+                self.dbg.record_event('EDIT', 'Debugger memory edit', address=hex(address),
+                                      before=before.hex(), after=data.hex())
             return {"ok": ok, "message": msg}
         if cmd == "write_register":
-            ok, msg = self.dbg.write_register(args["name"], _int_arg(args["value"]))
+            name = args["name"]
+            if not self._process_stopped() or not self.dbg.frame():
+                return {'ok': False, 'error':'Pause before editing registers'}
+            before = self.dbg.frame().FindRegister(name).GetValue()
+            ok, msg = self.dbg.write_register(name, _int_arg(args["value"]))
+            if ok:
+                self.dbg.record_event('EDIT', 'Debugger register edit', register=name, before=before,
+                                      after=self.dbg.frame().FindRegister(name).GetValue())
             return {"ok": ok, "message": msg}
         if cmd == "set_pc":
+            before = self.dbg.pc()
             ok, msg = self.dbg.set_pc(_int_arg(args["addr"]))
+            if ok:
+                self.dbg.record_event('EDIT', 'Debugger register edit', register='pc',
+                                      before=hex(before), after=hex(self.dbg.pc()))
             return {"ok": ok, "message": msg}
         if cmd == "memory_search":
             return self.cmd_memory_search(args)
@@ -382,8 +400,12 @@ class AgentSession:
             hits = self.dbg.scan_live_strings(
                 min_len=_int_arg(args.get("min_len", 8)),
                 budget_bytes=_int_arg(args.get("budget_bytes", 512 * 1024 * 1024)),
+                encoding=args.get('encoding','utf8'),
+                address=_int_arg(args['addr']) if 'addr' in args else None,
+                size=_int_arg(args['size']) if 'size' in args else None,
             )
-            return {"ok": True, "strings": [{"addr": a, "text": s} for (a, s) in hits]}
+            return {"ok": True, "coverage": self.dbg.last_scan,
+                    "strings": [{"addr": a, "text": s} for (a, s) in hits]}
         if cmd == "defense_enable":
             return self._defense(args["name"], True)
         if cmd == "defense_disable":
@@ -398,9 +420,9 @@ class AgentSession:
             return self.cmd_dump_exec()
         if cmd == "tracer_enable":
             was_enabled = self.tracer.enabled
-            if not was_enabled and any(key in args for key in ('hooks','preset','hardware','returns')):
+            if not was_enabled and any(key in args for key in ('hooks','preset','hardware','returns','bindings')):
                 self.tracer.configure(hooks=args.get("hooks"), preset=args.get("preset"),
-                    hardware=args.get("hardware", False), returns=args.get("returns", False))
+                    hardware=args.get("hardware", False), returns=args.get("returns", False), bindings=args.get('bindings'))
             total, resolved = self.tracer.enable(self.dbg.target, ci=self.dbg.ci)
             return {"ok": True, "total": total, "resolved": resolved, "already_enabled": was_enabled}
         if cmd == "tracer_disable":
@@ -414,7 +436,11 @@ class AgentSession:
             since = _int_arg(args.get("since", 0))
             return {"ok": True, **self.trace_log.snapshot(since)}
         if cmd == "raw":
-            ok, out, err = self.dbg.handle_command(args["command"])
+            raw = args["command"].strip()
+            if raw.split()[:1] in (['run'], ['r']) or raw.startswith('process launch'):
+                raise ValueError('Use restart to launch a new verified run')
+            self.dbg.record_event('COMMAND', 'User LLDB command', command=raw)
+            ok, out, err = self.dbg.handle_command(raw)
             return {"ok": ok, "output": out, "error_output": err}
         if cmd == "save":
             path = self.dbg.save_state(self._hidden_bp_ids())
@@ -426,6 +452,20 @@ class AgentSession:
     _FORK_DECISIONS = ("parent", "child")
     _EXEC_DECISIONS = ("block", "fake", "allow")
 
+    def _decision(self, pending, decision):
+        outcome = {'allow':'Allowed', 'parent':'Allowed', 'fake':'Simulated',
+                   'child':'Simulated', 'block':'Blocked'}.get(decision, 'Observed')
+        try:
+            self.dbg.decision_event(self._decision_context, pending['symbol'], outcome,
+                                    command=pending.get('command'), decision=decision)
+        except OSError as error:
+            self._log('Decision log failed: ' + str(error), error=True)
+
+    def _pending_call(self, thread, **pending):
+        self._decision_context = self.dbg.decision_context(thread, pending['bp_id'])
+        self._decision(pending, 'Pending')
+        return dict(pending, decision_id=self._decision_context['decision_id'])
+
     def _decide_fork(self, decision: str, timeout, poll_cb) -> dict:
         if not self._pending or self._pending.get("kind") != "fork":
             return {"ok": False, "error": "no pending fork decision"}
@@ -435,6 +475,7 @@ class AgentSession:
                 decision, self._FORK_DECISIONS)}
         def resume():
             result = self.dbg.resolve_fork(decision)
+            self._decision(self._pending, decision)
             self._pending = None
             return result
         return self._pump(resume=resume,
@@ -451,6 +492,7 @@ class AgentSession:
         from macdbg.core.script_exec import OSA_CALLS
         if pending.get('symbol') in OSA_CALLS:
             resumed = self.dbg.resolve_exec(decision, name=pending['symbol'])
+            self._decision(pending, decision)
             self._pending = None
             if resumed is False:
                 self._pending = self._check_pending_interactive()
@@ -459,6 +501,7 @@ class AgentSession:
             return self._pump(resume=None, max_wait=timeout, poll_cb=poll_cb)
         def resume():
             result = self.dbg.resolve_exec(decision, name=pending.get("symbol", ""))
+            self._decision(pending, decision)
             self._pending = None
             return result
         return self._pump(
@@ -477,6 +520,10 @@ class AgentSession:
         path, n = res
         details = (self.dbg.script_exec.pending['dump']
                    if self._pending.get('symbol', '').startswith('OSA') else {})
+        self._decision_context['dump_path'] = path
+        if details.get('content_path'):
+            self._decision_context['content_path'] = details['content_path']
+        self._decision(self._pending, 'Payload saved')
         return {"ok": True, "path": path, "bytes": n, **details}
 
     def _defense(self, name: str, enable: bool) -> dict:
@@ -502,6 +549,11 @@ class AgentSession:
             safe, error = d.analysis_cloak.validate_integrity(self.tracer.hardware_bp_ids)
         return {
             "ok": True,
+            "run_id": d.run.id if d.run else None,
+            "launch": d.run.info['launch'] if d.run else None,
+            "sample_hash": d.state.sha256 if d.state else None,
+            "restart_warnings": d.restart_warnings,
+            "simulation": d.offline_network.enabled,
             "program": self.program,
             "attach_pid": self.attach_pid,
             "process_state": state,
@@ -729,8 +781,10 @@ class AgentSession:
             # scope="all" scan themselves -- it defaults to a multi-GB sweep
             # of the whole address space, which can take tens of seconds.
             kwargs["total_budget_bytes"] = _int_arg(args["budget_bytes"])
+        if "addr" in args:
+            kwargs.update(address=_int_arg(args['addr']), size=_int_arg(args['size']), scope=args.get("scope","all"))
         hits, scanned = self.dbg.memory_search(needle, **kwargs)
-        return {"ok": True, "hits": [hex(h) for h in hits], "bytes_scanned": scanned}
+        return {"ok": True, "coverage": self.dbg.last_scan, "hits": [hex(h) for h in hits], "bytes_scanned": scanned}
 
     def cmd_restart(self) -> dict:
         if self.attach_pid:
@@ -745,6 +799,11 @@ class AgentSession:
             return {"ok": False, "error":
                      "refusing to restart: {!r} is no longer executable "
                      "(deleted, replaced, or permissions changed?)".format(self.program)}
+        try:
+            self.dbg.prepare_restart(self.tracer)
+        except (RuntimeError, ValueError, OSError) as error:
+            return {'ok': False, 'error': str(error)}
+        self._last_handled_stop = None
         # A pending fork/exec decision refers to a breakpoint hit in the
         # process we're about to kill -- resolving it after relaunch would
         # act on the wrong (or a nonexistent) stop. Restart makes it moot.
@@ -756,6 +815,9 @@ class AgentSession:
             p.Kill()
         if self.tracer.returns:
             self.tracer.returns.clear()
+        if hasattr(self, 'trace_log'):
+            self.trace_log.reset()
+            self._trace_count = 0
         hidden = self._hidden_bp_ids() - self.dbg.script_exec.breakpoint_ids()
         for bid in hidden:
             self.dbg.set_bp_enabled(bid, False)
@@ -766,6 +828,8 @@ class AgentSession:
         finally:
             for bid in hidden:
                 self.dbg.set_bp_enabled(bid, True)
+        for warning in self.dbg.restart_warnings:
+            self._log(warning, error=True)
         self._drain_lldb_pipe()
         proc = self.dbg.process
         result: dict = {"ok": True, "console": self._drain_console()}
@@ -1036,13 +1100,13 @@ class AgentSession:
                     peeked = self.dbg.peek_exec_hit(exec_bp)
                     if peeked is not None:
                         name, cmd = peeked
-                        return {"kind": "exec", "bp_id": exec_bp, "symbol": name, "command": cmd}
+                        return self._pending_call(thread, kind='exec', bp_id=exec_bp, symbol=name, command=cmd)
         if self.dbg.fork_interactive and self.dbg.fork_bp_ids:
             fork_bp = next((b for b in bp_ids if b in self.dbg.fork_bp_ids), None)
             if fork_bp is not None:
                 name = self.dbg.peek_fork_hit(fork_bp)
                 if name is not None:
-                    return {"kind": "fork", "bp_id": fork_bp, "symbol": name}
+                    return self._pending_call(thread, kind='fork', bp_id=fork_bp, symbol=name)
         return None
 
     def _log_exec_trace(self, thread) -> None:
@@ -1157,6 +1221,8 @@ class AgentSession:
     def _log(self, text: str, error: bool = False) -> None:
         if error:
             text = "\n".join("! " + l for l in text.splitlines()) + ("\n" if text.endswith("\n") else "")
+        if getattr(self.dbg, 'run', None):
+            self.dbg.run.console(text)
         self._console.append(text)
 
     def _drain_lldb_pipe(self) -> None:
@@ -1164,7 +1230,7 @@ class AgentSession:
             text = self.dbg.read_output()
             if not text:
                 return
-            self._console.append(text)
+            self._log(text)
 
     def _drain_console(self) -> str:
         text = "".join(self._console)

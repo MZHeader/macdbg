@@ -8,7 +8,8 @@ import uuid
 
 
 class TraceLog:
-    def __init__(self, directory, capacity=2000, capacity_bytes=16 * 1024 * 1024):
+    def __init__(self, directory, capacity=2000, capacity_bytes=16 * 1024 * 1024, prefix="trace"):
+        self.prefix = prefix
         self.directory = directory
         self.capacity = capacity
         self.capacity_bytes = capacity_bytes
@@ -29,7 +30,7 @@ class TraceLog:
             if self.path is None:
                 directory = self.directory()
                 os.makedirs(directory, exist_ok=True)
-                self.path = os.path.join(directory, "trace-{}-{}.jsonl".format(
+                self.path = os.path.join(directory, "{}-{}-{}.jsonl".format(self.prefix,
                     datetime.now().strftime("%Y%m%d-%H%M%S"), self.epoch[:12]))
             row = {**details, "n": self.count + 1, "epoch": self.epoch,
                    "timestamp": datetime.now(timezone.utc).isoformat(),

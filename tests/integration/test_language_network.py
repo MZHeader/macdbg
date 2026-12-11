@@ -105,7 +105,7 @@ class LanguageNetworkTests(unittest.TestCase):
         self.assertTrue(Path(value).is_file(), value)
         return value
 
-    def exercise(self, language, tls=False, spoof=False, trust=True, returns=False):
+    def exercise(self, language, tls=False, spoof=False, trust=True, returns=False, bypass=False, preset=None):
         binary = self.binary(language)
         expected = 'language={}&marker=benign-analyst-payload'.format(language)
         with responder(self.cert if tls else None, self.key if tls else None) as (base, received):
@@ -124,23 +124,26 @@ class LanguageNetworkTests(unittest.TestCase):
                             'body': 'fixture-online'}
                     if tls:
                         rule.update(tls_cert=str(self.cert), tls_key=str(self.key))
+                    if bypass:
+                        rule['tls_bypass'] = True
                     configured = agent.cmd('offline_network', {'rules': [rule]})
                     self.assertTrue(configured['ok'], configured)
-                enabled = agent.cmd('tracer_enable', {'returns': returns})
+                enabled = agent.cmd('tracer_enable', {'returns': returns, **({'preset': preset} if preset else {})})
                 self.assertTrue(enabled['ok'], enabled)
                 result = agent.cmd('continue', {'timeout': 40}, timeout=45)
                 self.assertEqual(result.get('event'), 'exited', result)
                 rows = agent.cmd('trace_hits')['hits']
                 events = agent.cmd('analysis_events')['hits']
                 self.assertFalse(agent.cmd('offline_network')['enabled'])
-            if not trust:
+            if not trust and not bypass:
                 self.assertNotEqual(result['exit']['code'], 0, result)
                 self.assertFalse(any(row.get('http_requests') for row in rows))
                 return
             self.assertEqual(result['exit']['code'], 0, result)
             self.assertIn('fixture-online', result['console'])
-            self.assertTrue(any(str(self.files / (language + '-analyst-marker.txt')) in row['call']
-                                for row in rows), 'file access lost from trace')
+            if preset is None:
+                self.assertTrue(any(str(self.files / (language + '-analyst-marker.txt')) in row['call']
+                                    for row in rows), 'file access lost from trace')
             requests = [request for row in rows for request in row.get('http_requests', [])
                         if request.get('url') == '/analyst-check' and request.get('complete')]
             self.assertEqual(len(requests), 1, requests)
@@ -172,3 +175,8 @@ class LanguageNetworkTests(unittest.TestCase):
     def test_rust_https_simulation(self): self.exercise('rust', tls=True, spoof=True)
     def test_rust_https_untrusted_certificate_fails(self): self.exercise('rust', tls=True, spoof=True, trust=False)
     def test_rust_http_response(self): self.exercise('rust', returns=True)
+    def test_go_network_preset(self): self.exercise('go', preset='network')
+    def test_rust_network_preset(self): self.exercise('rust', preset='network')
+    def test_go_tls_preset_and_response(self): self.exercise('go', tls=True, returns=True, preset='tls')
+    def test_rust_tls_preset_and_response(self): self.exercise('rust', tls=True, returns=True, preset='tls')
+    def test_go_scoped_certificate_bypass(self): self.exercise('go', tls=True, spoof=True, trust=False, bypass=True)

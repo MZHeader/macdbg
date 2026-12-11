@@ -86,13 +86,16 @@ class AgentProcess:
         self.extra_args = list(extra_args or [])
         self.env = os.environ.copy()
         self.env.update(env or {})
+        self.launch_environment = [part for key,value in (env or {}).items()
+                                   if key not in ('MACDBG_STATE_DIR','PYTHONDONTWRITEBYTECODE','PYTHONPATH')
+                                   for part in ('--env', key+'='+value)]
         self.session = "cloak_{}_{}".format(os.getpid(), uuid.uuid4().hex[:8])
         self.boot = None
 
     def __enter__(self):
         try:
             self.boot = _json_run(
-                [AGENT, "start", "--session", self.session, self.fixture,
+                [AGENT, "start", "--session", self.session, *self.launch_environment, self.fixture,
                  self.mode] + self.extra_args,
                 env=self.env, timeout=40)
             if not self.boot.get("ok"):

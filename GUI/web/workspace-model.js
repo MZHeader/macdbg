@@ -18,8 +18,8 @@
     run_to: ['Run to selection', 'F4'],
     follow: ['Follow selected operand', 'Enter'],
     snap_pc: ['Return to current PC', 'F5'],
-    back: ['Previous code location', 'Alt+Left'],
-    forward: ['Next code location', 'Alt+Right'],
+    back: ['Previous view or location', 'Alt+Left'],
+    forward: ['Next view or location', 'Alt+Right'],
     comment: ['Add / edit comment', ';'],
     find: ['Find text / bytes in memory', 'Mod+F'],
     goto: ['Go to address or symbol', 'Mod+G'],
@@ -36,6 +36,8 @@
     console: ['Toggle LLDB console', 'Mod+`'],
     lldb_palette: ['LLDB command palette', ''],
     recent: ['Recent targets and launch profiles', ''],
+    focus: ['Focus panel / restore layout', 'Mod+Shift+F'],
+    sidebar: ['Toggle sidebar', 'Mod+Shift+B'],
     settings: ['Workspace and shortcut settings', ''],
     actions: ['Search application actions', 'Mod+P'],
   };
@@ -93,6 +95,16 @@
     }
     return rows;
   }
+  function zoomShortcut(e) {
+    if (!e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return null;
+    if (e.key === '+' || e.key === '=') return 1;
+    if (e.key === '-' || e.key === '_') return -1;
+    if (e.key === '0') return 0;
+    return null;
+  }
+  function zoomLevel(percent, step) {
+    return step === 0 ? 100 : Math.max(70, Math.min(150, percent + step * 10));
+  }
   function keyName(e) {
     const aliases={ArrowLeft:'Left',ArrowRight:'Right',ArrowUp:'Up',ArrowDown:'Down',' ':'Space',Escape:'Esc'};
     let key=aliases[e.key] || e.key;
@@ -106,7 +118,96 @@
     const actual=keyName(e);
     return actual===binding || (binding.includes('Mod+') && (actual===binding.replace('Mod+','Meta+') || actual===binding.replace('Mod+','Ctrl+')));
   }
-  const api={bindings,ACTION_INFO,DEFAULT_KEYS,X64_KEYS,hex,parseHex,range,historyPush,typed,keyName,matches,encodeUtf16};
+  // Pair before filtering or paging. An event can outlive its partner in the
+  // bounded trace window. Never infer a match from a symbol, thread or time.
+  function traceCalls(rows) {
+    const pending = new Map(), calls = [];
+    for (const row of rows) {
+      const key = row.epoch && row.pid != null && row.invocation != null
+        ? JSON.stringify([row.epoch,row.pid,row.invocation]) : null;
+      const returned = row.phase === 'return';
+      if (returned && key && pending.has(key)) {
+        pending.get(key).result = row;
+        pending.delete(key);
+        continue;
+      }
+      const call = {entry:returned ? null : row, result:returned ? row : null};
+      calls.push(call);
+      if (key && row.phase === 'entry') pending.set(key,call);
+    }
+    return calls;
+  }
+  function traceResult({entry,result}) {
+    if (result) {
+      const error = result.errno != null ? ' · '+(result.errno_name || 'errno '+result.errno) : '';
+      const value = result.return_value == null ? 'Returned' : '→ '+result.return_value;
+      return {kind:error ? 'error' : 'returned', label:value+error};
+    }
+    if (entry.return_error || entry.return_status === 'unavailable') return {kind:'unavailable',label:'Unavailable'};
+    if (entry.phase && entry.phase !== 'entry') return {kind:'other',label:'—'};
+    return {kind:'entry',label:'Entry only'};
+  }
+  function matchesTraceResult(call, filter) {
+    if (filter === 'all') return true;
+    if (filter === 'returned') return !!call.result;
+    const kind = traceResult(call).kind;
+    if (filter === 'missing') return kind === 'entry' || kind === 'unavailable';
+    return kind === filter;
+  }
+  function navigationTrail(limit=100) {
+    const back=[], forward=[];
+    return {
+      back, forward,
+      reset(){ back.length=forward.length=0; },
+      push(item) {
+        back.push(item);
+        if(back.length>limit) back.shift();
+        forward.length=0;
+      },
+      move(delta, current) {
+        const from=delta<0?back:forward, to=delta<0?forward:back;
+        if(!Number.isInteger(delta) || !delta || Math.abs(delta)>from.length) return null;
+        for(let i=0;i<Math.abs(delta);i++) {
+          to.push(current);
+          current=from.pop();
+        }
+        return current;
+      }
+    };
+  }
+  function registerGroups(registers, pinned) {
+    const groups = ['Execution','Arguments','General purpose','Callee-saved','SIMD / floating point','Flags','32-bit aliases','Other']
+      .map(label=>({label,rows:[]}));
+    for(const row of registers) {
+      const name=row.name.toLowerCase();
+      if (pinned.includes(row.name)) continue;
+      const index=/^(pc|sp|fp|lr|x29|x30|rip|rsp|rbp)$/.test(name)?0:
+        /^x[0-7]$/.test(name)?1:/^x(19|2[0-8])$/.test(name)?3:
+        /^(?:[vsdhbq]\d+|fpsr|fpcr)$/.test(name)?4:
+        /^(cpsr|rflags|eflags|nzcv)$/.test(name)?5:
+        /^w\d+$/.test(name)?6:/^(x\d+|r\w+)$/.test(name)?2:7;
+      groups[index].rows.push(row);
+    }
+    return groups.filter(group=>group.rows.length);
+  }
+  function codeStyles(rows) {
+    const starts = new Set();
+    for (const row of rows) {
+      if (!/^(b(?:\..+)?|[ct]bn?z)$/.test(row.mn)) continue;
+      const operand = row.ops.map(([text])=>text).join('').match(/0x[\da-f]+/gi);
+      if (operand) starts.add(Number(operand[operand.length-1]));
+    }
+    let alternate=false;
+    return rows.map((row,index)=>{
+      const prev=rows[index-1],next=rows[index+1];
+      if(row.func) alternate=false;
+      else if(prev && (starts.has(row.addr) || /^(b(?:\..+)?|br(?:a[ab]z?)?|[ct]bn?z|ret\w*|eret|brk)$/.test(prev.mn))) alternate=!alternate;
+      const padding=(row.mn==='nop' || (row.mn==='udf' && row.bytes==='00 00 00 00')) &&
+        (prev?.mn===row.mn || next?.mn===row.mn);
+      return (alternate?' block-alt':'')+(padding?' padding-insn':'');
+    });
+  }
+  const api={navigationTrail,registerGroups,codeStyles,traceCalls,traceResult,matchesTraceResult,zoomShortcut,zoomLevel,bindings,ACTION_INFO,DEFAULT_KEYS,X64_KEYS,hex,parseHex,range,historyPush,typed,keyName,matches,encodeUtf16};
   if (typeof module!=='undefined' && module.exports) module.exports=api;
   else root.MacdbgWorkspaceModel=api;
 })(typeof window!=='undefined'?window:globalThis);

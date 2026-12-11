@@ -17,7 +17,7 @@ from macdbg.core.breakpoints import validate_hardware_capacity, hardware_breakpo
 from macdbg.core.code_navigation import CodeNavigation
 
 
-DEFAULTS = {'font_size':13, 'left_percent':65, 'top_percent':60, 'console_height':180,
+DEFAULTS = {'ui_zoom':100, 'font_size':13, 'left_percent':65, 'top_percent':60, 'console_height':180,
             'console_open':False, 'show_shortcuts':False, 'shortcuts':{}, 'columns':{},
             'pinned_registers':['pc','sp','lr','x16'], 'dump_formats':['hex']*4}
 
@@ -41,10 +41,11 @@ def launch_controls(controls, stop):
 class Preferences:
     def __init__(self, directory=None):
         self.path = Path(directory or state_store.STATE_DIR)/'workspace.json'
-        self.data = {'settings':copy.deepcopy(DEFAULTS),'recent':[],'launches':[]}
+        self.data = {'appearance':{}, 'settings':copy.deepcopy(DEFAULTS),'recent':[],'launches':[]}
         try:
             if self.path.stat().st_size <= 256*1024:
                 data = json.loads(self.path.read_text())
+                self.data['appearance'] = self.appearance(data.get('appearance', {}))
                 self.data['settings'].update(self.validate(data.get('settings',{})))
                 self.data['recent'] = [self.launch(p) for p in data.get('recent',[])][:20]
                 self.data['launches'] = [self.launch(p) for p in data.get('launches',[])][:20]
@@ -62,6 +63,7 @@ class Preferences:
         if stop not in ('entry','loader') or profile not in ('manual','intercept'):
             raise ValueError('Invalid launch mode')
         return {'path':path,'args_text':args,'stop_at':stop,'profile':profile,
+                'cwd':str(item.get('cwd') or ''), 'inherit':item.get('inherit') is True,
                 'setup':launch_controls(item.get('setup',[]),stop),'name':str(item.get('name',Path(path).name))[:100]}
 
     @staticmethod
@@ -69,7 +71,10 @@ class Preferences:
         if not isinstance(patch,dict) or set(patch)-set(DEFAULTS):
             raise ValueError('Unknown workspace preference')
         for key,value in patch.items():
-            if key in ('font_size','left_percent','top_percent','console_height'):
+            if key == 'ui_zoom':
+                if type(value) is not int or value not in range(70, 151, 10):
+                    raise ValueError('Choose a zoom level from 70% to 150% in 10% steps')
+            elif key in ('font_size','left_percent','top_percent','console_height'):
                 low,high = {'font_size':(10,22),'left_percent':(30,80),'top_percent':(30,80),'console_height':(90,600)}[key]
                 if not isinstance(value,(int,float)) or not math.isfinite(value) or not low<=value<=high:
                     raise ValueError('Invalid '+key)
@@ -87,6 +92,14 @@ class Preferences:
             elif not isinstance(value,bool):
                 raise ValueError('Expected boolean preference')
         return patch
+
+    @staticmethod
+    def appearance(values):
+        # Keep review-only layout preferences separate from legacy settings.
+        if not isinstance(values, dict):
+            return {}
+        return {key: value for key, value in values.items()
+                if key in ('collapsed', 'hide_bytes') and isinstance(value, bool)}
 
     def save(self):
         self.path.parent.mkdir(parents=True,exist_ok=True)
@@ -139,6 +152,10 @@ class Workspace:
         return int(found[0]['addr'],16)
 
     def command(self,action,args):
+        if action == 'appearance':
+            self.preferences.data['appearance'].update(self.preferences.appearance(args))
+            self.preferences.save()
+            return self.preferences.data['appearance'].copy()
         if action=='preferences':
             result = self.preferences.update(args) if args else copy.deepcopy(self.preferences.data)
             for collection in ('recent','launches'):
@@ -164,7 +181,10 @@ class Workspace:
                 self.edits.clear()
                 self.save()
             return result
-        if action=='instruction': return self.code.info(self.address(args['address']))
+        if action=='instruction':
+            from .snapshot import code_location
+            address = self.address(args['address'])
+            return {**self.code.info(address), 'location':code_location(self.dbg, address)}
         if action=='graph': return self.code.graph(self.address(args['address']),int(args.get('limit',1024)),int(args.get('offset',0)))
         if action=='symbols': return self.code.symbols(str(args.get('query','')),args.get('module'),int(args.get('offset',0)))
         if action=='references': return self.code.references(self.address(args['address']),args.get('module'),int(args.get('offset',0)))

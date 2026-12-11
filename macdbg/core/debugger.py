@@ -16,24 +16,13 @@ from .script_exec import ScriptExec, OSA_CALLS
 from .self_trap import SelfTrapForwarder
 from .entry_plan import EntryPlan
 from .trace_log import TraceLog
+from . import launch as launch_config, investigation
+from .state import sha256_of
 from .analysis_memory import MemoryAnalysis
 from .instruction_trace import InstructionTrace
 from .syscall_monitor import SyscallMonitor
 from .offline_network import OfflineNetwork
 from .state import BinaryState, StoredBP, Patch, load_for, STATE_DIR
-
-
-def _looks_like_string(span: bytes, wanted: set) -> bool:
-    if not span:
-        return False
-    if len(set(span)) == 1:
-        return False
-    letters = sum(1 for b in span if b in wanted)
-    if letters == 0:
-        return False
-    if letters < max(2, len(span) // 4):
-        return False
-    return True
 
 
 class Debugger:
@@ -85,13 +74,46 @@ class Debugger:
         self.self_trap = SelfTrapForwarder(self)
         self.direct_syscall_requested = False
         self.entry_plan = EntryPlan(self)
-        self.analysis_events = TraceLog(lambda: self._dumps_dir(), capacity=500, capacity_bytes=2*1024*1024)
+        self.launch_options = launch_config.options()
+        self.run = None
+        self.parent_run = os.environ.get('MACDBG_PARENT_RUN')
+        self._breakpoints_ready = False
+        self._image_uuid = None
+        self.last_scan = {}
+        self.restart_warnings = []
+        self.analysis_events = TraceLog(self.log_directory, capacity=500, capacity_bytes=2*1024*1024, prefix='events')
         self._recorded_stop = None
         self.defense_hits = {}
         self.memory_analysis = MemoryAnalysis(self)
         self.instruction_trace = InstructionTrace(self)
         self.syscall_monitor = SyscallMonitor(self)
         self.offline_network = OfflineNetwork(self)
+
+    def log_directory(self):
+        return str(self.run.directory) if self.run else self._dumps_dir()
+
+    def start_run(self, config):
+        previous = self.run.id if self.run else None
+        self.analysis_events.reset()
+        self._recorded_stop = None
+        self.last_scan = {}
+        self.run = investigation.Run(self, config, previous)
+        if self.state and not self._attached:
+            self.state.retire_patches()
+        if self.restart_warnings:
+            self.record_event('RUN', 'Restart changed active controls', warnings=self.restart_warnings)
+
+    def decision_context(self, thread, bp_id):
+        context = self.process_call_context(thread)
+        context['stop_id'] = self.process.GetStopID()
+        context['decision_id'] = '{}:{}:{}:{}:{}'.format(
+            context['pid'], context['stop_id'], context['tid'], context['pc'], bp_id)
+        return context
+
+    def decision_event(self, context, name, outcome, **details):
+        if 'dump_path' in context:
+            details['artifact'] = 'artifacts/' + os.path.basename(context['dump_path'])
+        return self.record_event('PROCESS', name, **context, outcome=outcome, **details)
 
     def record_event(self, category, message, **details):
         if not hasattr(self, 'analysis_events'):
@@ -205,16 +227,16 @@ class Debugger:
             self._decision_authorized = False
 
     def create_target(self, path: str) -> lldb.SBTarget:
+        path = os.path.abspath(path)
+        state = load_for(path)
         self._dispose_target()
         err = lldb.SBError()
         self.target = self.dbg.CreateTarget(path, None, None, True, err)
         if not err.Success() or not self.target.IsValid():
             raise RuntimeError(f"CreateTarget failed: {err.GetCString()}")
         self.hardware_bp_ids.clear()
-        try:
-            self.state = load_for(path)
-        except Exception:
-            self.state = None
+        self.state = state
+        self._image_uuid = self.target.GetModuleAtIndex(0).GetUUIDString()
         self.timing.rules = self.state.timing_rules if self.state else []
         if self.state and self.state.identity_profile:
             self.analysis_cloak.configure_identity(self.state.identity_profile)
@@ -234,6 +256,9 @@ class Debugger:
         self.syscall_monitor.configure(False)
         self.memory_analysis.reset()
         self.analysis_events.reset()
+        self.run = None
+        self.restart_warnings = []
+        self._breakpoints_ready = False
         self.defense_hits.clear()
         self.self_trap.reset()
         self.direct_syscall_requested = False
@@ -279,6 +304,7 @@ class Debugger:
     def restore_stored_breakpoints(self) -> int:
         if not self.state or not self.target or not self.target.IsValid():
             return 0
+        self._breakpoints_ready = False
         from .breakpoints import restore_breakpoint
         restored = []
         try:
@@ -297,6 +323,7 @@ class Debugger:
             for bid in restored:
                 self.delete_breakpoint(bid)
             raise
+        self._breakpoints_ready = True
         return len(restored)
 
     def snapshot_user_breakpoints(self, exclude_ids: set) -> List[StoredBP]:
@@ -348,7 +375,16 @@ class Debugger:
     def save_state(self, exclude_ids: set) -> Optional[str]:
         if not self.state:
             return None
-        self.state.breakpoints = self.snapshot_user_breakpoints(exclude_ids)
+        if self.state.patches and not self._attached:
+            self.state.saved_patches = list(self.state.patches)
+        if self._breakpoints_ready:
+            items = self.snapshot_user_breakpoints(exclude_ids)
+            if self._attached:
+                # Absolute addresses without a module resolver cannot survive ASLR.
+                items = [bp for bp in items if bp.specification and (
+                    bp.specification['Breakpoint']['BKPTResolver']['Type'] != 'Address'
+                    or bp.specification['Breakpoint']['BKPTResolver']['Options'].get('ModuleName'))]
+            self.state.breakpoints = items
         return self.state.save()
 
     def interpose_dylib(self) -> str:
@@ -412,7 +448,37 @@ class Debugger:
             "MACDBG_TRACE_FD={}".format(self.INTERPOSE_FD),
         ]
 
+    def verify_executable(self):
+        if not self.state or self._attached:
+            raise RuntimeError('Open a launchable target first')
+        path = self.state.binary_path
+        if not os.path.isfile(path) or not os.access(path, os.X_OK):
+            raise RuntimeError('Executable unavailable. Check the path and permissions.')
+        if sha256_of(path) != self.state.sha256:
+            raise RuntimeError('Executable changed on disk. Open it as a new sample.')
+        launch_config.options(**self.launch_options)
+
+    def prepare_restart(self, tracer):
+        self.verify_executable()
+        dropped = []
+        if self.offline_network.enabled or (self.run and self.run.info.get('simulation_active')):
+            dropped.append('Network simulation stopped. Review rules before continuing.')
+        if self.syscall_monitor.enabled:
+            dropped.append('Executable mapping monitor stopped.')
+        if getattr(tracer, 'bindings', None):
+            dropped.append('Process-specific trace bindings retired. Rebind for this run.')
+        self.restart_warnings = dropped
+        if self.run:
+            investigation.checkpoint(self, tracer)
+            self.run.update(self, ended=investigation.now())
+        if self.state.patches:
+            self.state.saved_patches = list(self.state.patches)
+        if not self.state.save():
+            raise RuntimeError('Could not save state before restart')
+        tracer.retire_bindings()
+
     def launch(self, argv: List[str]) -> lldb.SBProcess:
+        self.verify_executable()
         self._hardware_recovery = self._hardware_recovery_failed = None
         self.offline_network.disable()
         self.instruction_trace.stop('Target relaunched')
@@ -450,13 +516,8 @@ class Debugger:
         info.SetLaunchFlags(
             lldb.eLaunchFlagStopAtEntry | lldb.eLaunchFlagDisableASLR
         )
-        # A fresh SBLaunchInfo launches with an empty environment, so the target
-        # sees no PATH and anything it shells out to (do shell script, system,
-        # posix_spawn) falls back to /usr/bin:/bin and can't find tools in
-        # /usr/sbin like system_profiler. Inherit our environment, minus the
-        # debugger-only Python path and state-directory configuration.
-        env = ["{}={}".format(k, v) for k, v in os.environ.items()
-               if k not in {"PYTHONPATH", "MACDBG_STATE_DIR"}]
+        info.SetWorkingDirectory(self.launch_options['cwd'])
+        env = launch_config.variables(self.launch_options)
         # The interposer rides DYLD_INSERT_LIBRARIES into every child of the fork
         # tree and reports to a temp file macdbg tails, so children get traced
         # even though lldb can't follow a fork on macOS.
@@ -474,6 +535,20 @@ class Debugger:
             if not err.Success():
                 raise RuntimeError(f"Launch failed: {err.GetCString()}")
             self._attached = False
+            try:
+                self.verify_executable()
+                loaded = self.target.GetModuleAtIndex(0)
+                if self._image_uuid and self._image_uuid != loaded.GetUUIDString():
+                    raise RuntimeError('Loaded image UUID changed. Open it as a new sample.')
+                self.start_run({'cwd': self.launch_options['cwd'], 'inherit': self.launch_options['inherit'],
+                                'environment_names': sorted(item.partition('=')[0] for item in env),
+                                'stop_at': self.launch_stop, 'arguments': list(argv),
+                                'warnings': self.restart_warnings})
+                if not self.state.breakpoints:
+                    self._breakpoints_ready = True
+            except Exception:
+                self.process.Kill()
+                raise
             if self.launch_stop == "entry":
                 self._advance_to_entry_point()
             elif self.process.GetState() == lldb.eStateStopped:
@@ -481,6 +556,8 @@ class Debugger:
         finally:
             self.dbg.SetAsync(was_async)
         self._hook_listener(self.process)
+        investigation.migrate_notes(self)
+        self.run.update(self)
         if memory_requested:
             self.memory_analysis.enable()
         if timing_requested:
@@ -612,7 +689,23 @@ class Debugger:
             raise RuntimeError(
                 "attach failed: {}".format(err.GetCString() or "unknown"))
         self._attached = True
-        self._hook_listener(self.process)
+        try:
+            path = str(self.target.GetExecutable())
+            try:
+                self.state = load_for(path, attached=True)
+            except OSError:
+                self.state = BinaryState('', path or 'attached-{}'.format(pid), attached=True)
+            # Attach shares annotations, but has its own breakpoint collection.
+            self.start_run({})
+            if self.state.sha256:
+                self.restore_stored_breakpoints()
+            if not self.state.sha256:
+                self.state.binary_path = 'unverified-' + self.run.id
+                self.run.update(self, hash_source='Unavailable. Image on disk could not be read.')
+            self._hook_listener(self.process)
+        except Exception:
+            self.process.Detach()
+            raise
         return self.process
 
     def _hook_listener(self, process: lldb.SBProcess) -> None:
@@ -2182,7 +2275,9 @@ class Debugger:
         return cap["sym"], self._exec_preview(cap)
 
     def _dumps_dir(self) -> str:
-        """Dumps sit beside the sample's state in ~/.macdbg/<name>-<sha>/dumps/."""
+        """Keep artifacts from separate runs and attached processes distinct."""
+        if getattr(self, 'run', None):
+            return str(self.run.artifacts)
         if self.state:
             return self.state.dumps_dir()
         return os.path.join(STATE_DIR, "unknown", "dumps")
@@ -2482,83 +2577,10 @@ class Debugger:
         "__const",
     )
 
-    def scan_live_strings(self, min_len: int = 8,
-                          budget_bytes: int = 512 * 1024 * 1024, cancelled=None) -> List[Tuple[int, str]]:
-        """Scan heap, stack, and private mmap regions for null-terminated ASCII
-        runs that look like real strings. Skips libraries and the target's own
-        static sections. Bounded by `budget_bytes`."""
-        if not self.process or not self.process.IsValid():
-            return []
-        exec_name = ""
-        if self.target and self.target.IsValid():
-            exec_name = self.target.GetExecutable().GetFilename() or ""
-        target_ranges, _ = self._scope_metadata(exec_name)
-        out: List[Tuple[int, str]] = []
-        scanned = 0
-        addr = 0
-        seen_end = -1
-        for _ in range(8192):
-            info = lldb.SBMemoryRegionInfo()
-            err = self.process.GetMemoryRegionInfo(addr, info)
-            if not err.Success():
-                break
-            base = info.GetRegionBase()
-            end = info.GetRegionEnd()
-            if end <= seen_end or end == base:
-                break
-            seen_end = end
-            size = end - base
-            addr = end
-            if not info.IsReadable() or size <= 0:
-                continue
-            if not self._region_in_target_scope(base, exec_name):
-                continue
-            if self._range_overlaps_any(base, end, target_ranges):
-                continue
-            chunk_size = 4 * 1024 * 1024
-            off = 0
-            while off < size:
-                if cancelled and cancelled():
-                    raise InterruptedError("memory scan cancelled")
-                if scanned >= budget_bytes:
-                    return out
-                take = min(chunk_size, size - off)
-                rerr = lldb.SBError()
-                data = self.process.ReadMemory(base + off, take, rerr)
-                if not rerr.Success() or not data:
-                    break
-                scanned += len(data)
-                self._collect_printable_runs(bytes(data), base + off, min_len, out)
-                off += take
-        return out
-
-    @staticmethod
-    def _range_overlaps_any(base: int, end: int, ranges) -> bool:
-        for lo, hi in ranges:
-            if lo < end and hi > base:
-                return True
-        return False
-
-    @staticmethod
-    def _collect_printable_runs(data: bytes, base: int, min_len: int,
-                                out: List[Tuple[int, str]]) -> None:
-        run_start = None
-        letters_or_paths = set(b"abcdefghijklmnopqrstuvwxyz"
-                               b"ABCDEFGHIJKLMNOPQRSTUVWXYZ/.-_")
-        for i, b in enumerate(data):
-            if 32 <= b < 127 or b in (9, 10, 13):
-                if run_start is None:
-                    run_start = i
-                continue
-            if run_start is not None:
-                if b == 0 and (i - run_start) >= min_len:
-                    span = data[run_start:i]
-                    if _looks_like_string(span, letters_or_paths):
-                        try:
-                            out.append((base + run_start, span.decode("ascii")))
-                        except UnicodeDecodeError:
-                            pass
-                run_start = None
+    def scan_live_strings(self, min_len=8, budget_bytes=512*1024*1024, cancelled=None,
+                          encoding='utf8', address=None, size=None):
+        from .scanning import live_strings
+        return live_strings(self, min_len, budget_bytes, cancelled, encoding, address, size)
 
     def extract_strings(self, min_len: int = 5) -> List[Tuple[int, str]]:
         """Extract null-terminated strings from the executable's string sections.
@@ -2637,98 +2659,8 @@ class Debugger:
             out.append((i, pc, fn, mod))
         return out
 
-    def memory_search(self, needle: bytes, max_hits: int = 32,
-                      total_budget_bytes: int = 4 * 1024 * 1024 * 1024,
-                      scope: str = "target", cancelled=None) -> Tuple[List[int], int]:
-        """Search process memory for `needle`. scope "target" covers the binary's
-        own sections plus anonymous regions (heap, stack, mmaps); scope "all"
-        covers every readable region. Returns (hits, bytes_scanned).
-        """
-        if not self.process or not self.process.IsValid() or not needle:
-            return [], 0
-        exec_name = ""
-        if self.target and self.target.IsValid():
-            exec_name = self.target.GetExecutable().GetFilename() or ""
-        hits: List[int] = []
-        scanned = 0
-        addr = 0
-        seen_end = -1
-        for _ in range(8192):
-            info = lldb.SBMemoryRegionInfo()
-            err = self.process.GetMemoryRegionInfo(addr, info)
-            if not err.Success():
-                break
-            base = info.GetRegionBase()
-            end = info.GetRegionEnd()
-            if end <= seen_end or end == base:
-                break
-            seen_end = end
-            size = end - base
-            addr = end
-            if not info.IsReadable() or size <= 0:
-                continue
-            if scope == "target" and not self._region_in_target_scope(base, exec_name):
-                continue
-            chunk_size = 4 * 1024 * 1024
-            off = 0
-            carry = b""
-            while off < size:
-                if cancelled and cancelled():
-                    raise InterruptedError("memory scan cancelled")
-                if scanned >= total_budget_bytes:
-                    return hits, scanned
-                take = min(chunk_size, size - off)
-                rerr = lldb.SBError()
-                data = self.process.ReadMemory(base + off, take, rerr)
-                if not rerr.Success() or not data:
-                    break
-                scanned += len(data)
-                buf = carry + data
-                start = 0
-                while True:
-                    idx = buf.find(needle, start)
-                    if idx < 0:
-                        break
-                    hits.append(base + off - len(carry) + idx)
-                    if len(hits) >= max_hits:
-                        return hits, scanned
-                    start = idx + 1
-                carry = buf[-(len(needle) - 1):] if len(needle) > 1 else b""
-                off += take
-        return hits, scanned
-
-    def _region_in_target_scope(self, addr: int, exec_name: str) -> bool:
-        if not self.target or not self.target.IsValid():
-            return True
-        target_ranges, cache_low = self._scope_metadata(exec_name)
-        for lo, hi in target_ranges:
-            if lo <= addr < hi:
-                return True
-        if cache_low is not None and addr >= cache_low:
-            return False
-        return True
-
-    def _scope_metadata(self, exec_name: str):
-        cache = getattr(self, "_range_cache", None)
-        if cache and cache[0] == exec_name:
-            return cache[1], cache[2]
-        target: List[Tuple[int, int]] = []
-        other_header_low: Optional[int] = None
-        for i in range(self.target.GetNumModules()):
-            m = self.target.GetModuleAtIndex(i)
-            name = m.GetFileSpec().GetFilename() or ""
-            is_target = (name == exec_name)
-            if is_target:
-                for s in range(m.GetNumSections()):
-                    sec = m.GetSectionAtIndex(s)
-                    la = sec.GetLoadAddress(self.target)
-                    if la == lldb.LLDB_INVALID_ADDRESS or la == 0:
-                        continue
-                    target.append((la, la + sec.GetByteSize()))
-            else:
-                hdr = m.GetObjectFileHeaderAddress().GetLoadAddress(self.target)
-                if hdr != lldb.LLDB_INVALID_ADDRESS and hdr != 0:
-                    if other_header_low is None or hdr < other_header_low:
-                        other_header_low = hdr
-        self._range_cache = (exec_name, target, other_header_low)
-        return target, other_header_low
+    def memory_search(self, needle, max_hits=32, total_budget_bytes=4*1024*1024*1024,
+                      scope="target", cancelled=None, address=None, size=None):
+        """Search the main image and private regions, or every readable image with scope=all."""
+        from .scanning import search
+        return search(self, needle, max_hits, total_budget_bytes, scope, cancelled, address, size)

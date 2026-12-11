@@ -113,6 +113,7 @@ class ReviewRegressionTests(unittest.TestCase):
             returned = next(row for row in agent.cmd('trace_hits')['hits'] if row['phase']=='return')
             self.assertEqual(returned['return_value'],-1)
             self.assertEqual(returned['errno'],2)
+            self.assertEqual(returned['errno_name'],'ENOENT')
 
     def test_memory_diff_monitor_and_first_execution_guard(self):
         with AgentProcess(FIXTURE_DIR / 'memory_analysis_fixture', '', env=self.env) as agent:

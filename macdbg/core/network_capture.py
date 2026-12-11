@@ -33,6 +33,8 @@ RESUME_PATTERN = r"-\[(NSURLSessionTask|__NSCF[^ ]*Task) resume\]"
 # LLDB may demangle Rust symbols with or without the legacy hash suffix.
 # Match the method boundary so write_all/flush aren't decoded as byte slices.
 RUSTLS_WRITE_PATTERN = r"rustls.*conn.*Writer.*::write(_vectored)?(::h[0-9a-f]+)?$"
+RUSTLS_READ_PATTERN = r"rustls.*conn.*Reader.*::read(::h[0-9a-f]+)?$"
+RUSTLS_BORROW_PATTERN = r"rustls.*conn.*Reader.*::into_first_chunk(::h[0-9a-f]+)?$"
 
 
 def _reg(frame, name):
@@ -193,6 +195,26 @@ class NetworkCapture:
                 gap = len(piece) < min(length, CAPTURE_LIMIT - (captured - len(piece)))
         return b"".join(chunks), total
 
+    def lifecycle(self, pid, name, args, value):
+        if value < 0:
+            return
+        source = 'pid:{}:fd:{}'.format(pid, args[0])
+        destination = 'pid:{}:fd:{}'.format(pid, value)
+        if name in ('dup', 'dup2'):
+            if source == destination:
+                return
+            old = self.sockets.pop(destination, None)
+            if old and old not in self.sockets.values():
+                self.http.discard(old)
+            if source in self.sockets:
+                self.sockets[destination] = self.sockets[source]
+        elif name == 'accept':
+            self.sockets[destination] = destination
+        while len(self.sockets) > 256:
+            old, stream = self.sockets.popitem(last=False)
+            if stream not in self.sockets.values():
+                self.http.discard(stream)
+
     def observe(self, frame, process, name):
         identity = process.GetUniqueID()
         if identity != self.process_id:
@@ -203,14 +225,15 @@ class NetworkCapture:
         descriptor = "pid:{}:fd:{}".format(pid, _reg(frame, "x0"))
         if function in ("connect", "connectx"):
             self.http.discard(descriptor)
-            self.sockets[descriptor] = True
+            self.sockets[descriptor] = descriptor
             self.sockets.move_to_end(descriptor)
             while len(self.sockets) > 256:
                 old, _ = self.sockets.popitem(last=False)
                 self.http.discard(old)
+        stream = self.sockets.get(descriptor, descriptor)
         if function == "close" or (function == "shutdown" and _reg(frame, "x1") in (1, 2)):
-            requests = self.http.flush(descriptor)
             self.sockets.pop(descriptor, None)
+            requests = self.http.flush(stream) if stream not in self.sockets.values() or function == 'shutdown' else []
             return {"http_requests": requests} if requests else {}
         if function in TLS_CLOSES:
             requests = []
@@ -219,7 +242,10 @@ class NetworkCapture:
                 requests.extend(self.http.flush(key))
             return {"http_requests": requests} if requests else {}
         if function in ('read', 'recv', 'recvfrom') and descriptor in self.sockets:
-            return {'capture_stream': descriptor, 'direction': 'inbound'}
+            return {'capture_stream': stream, 'direction': 'inbound'}
+        if function == 'crypto/tls.(*Conn).Read' or re.search(RUSTLS_READ_PATTERN, function) or re.search(RUSTLS_BORROW_PATTERN, function):
+            return {'capture_stream': 'pid:{}:{}:{:#x}'.format(pid, function, _reg(frame, 'x0')),
+                    'direction': 'inbound'}
         if "TaskWith" in name or name.endswith(" resume]"):
             request = _request(frame, process, name)
             return {"capture_source": name, "http_requests": [request]} if request else {}
@@ -250,7 +276,7 @@ class NetworkCapture:
                     raise ValueError("negative TLS write length")
             data = _read(process, address, length)
         key = ("pid:{}:{}:{:#x}".format(pid, function, _reg(frame, "x0"))
-               if is_tls or is_aead else descriptor)
+               if is_tls or is_aead else stream)
         if rustls_write:
             # Writer is a temporary wrapper around a fat PlaintextSink pointer.
             # Its stack address can change between writes or be reused by other

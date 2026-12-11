@@ -89,3 +89,7 @@ $(CONTROLLED_SYSCTL_FIXTURE): analysis_fixture.m $(SYSCTL_HOST) | $(BUILD)
 
 clean:
 	rm -rf $(BUILD)
+
+all: $(BUILD)/investigation_fixture
+$(BUILD)/investigation_fixture: investigation_fixture.c | $(BUILD)
+	clang $(CFLAGS) $< -o $@

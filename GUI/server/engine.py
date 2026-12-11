@@ -18,6 +18,7 @@ from typing import Dict, List, Optional
 
 import lldb
 
+from macdbg.core import investigation
 from macdbg.core.debugger import Debugger
 from macdbg.core.disasm import disasm_around, extract_addr
 from macdbg.core.events import EventPump, OutputEvent, StopEvent
@@ -60,22 +61,26 @@ class Engine:
         self.dbg = Debugger()
         self.tracer = Tracer()
         self.tracer.debugger = self.dbg
-        self.dbg.extra_hardware_bp_ids = lambda: self.tracer.hardware_bp_ids | self.dbg.memory_analysis.returns.ids()
+        self.dbg.extra_hardware_bp_ids = lambda: self.tracer.hardware_bp_ids | self.dbg.memory_analysis.returns.ids() | self.dbg.offline_network.returns.ids()
         self.pump: Optional[EventPump] = None
 
         self._prev_regs: Dict[str, str] = {}
+        self._register_context = None
+        self._register_baseline = {}
         self._annot_cache: Dict[str, str] = {}
         self._mem_follow: Optional[int] = None
         self._mem_follow_len = 1
         self._disasm_follow: Optional[int] = None
         self._trace_count = 0
         self._trace_lock = threading.Lock()
-        self.trace_log = TraceLog(lambda: self.dbg._dumps_dir())
+        self.trace_log = TraceLog(self.dbg.log_directory)
         self._strings_bin: List = []
         self._strings_live: List = []
+        self._string_scan = {}
         self._search_last: Optional[bytes] = None
         self._search_hits: List[int] = []
         self._search_pos = 0
+        self._view_frame = None
         self._resuming = False
         self._last_stop_event_key = None
         self._pending_exec = None   # (name, cmd, bp_id)
@@ -139,6 +144,7 @@ class Engine:
             self.pump.stop()
         try:
             self._save_session()
+            investigation.checkpoint(self.dbg, self.tracer)
         except Exception:
             pass
         try:
@@ -226,13 +232,14 @@ class Engine:
             import shlex
             self.workspace.preferences.remember({'path':program,'args_text':shlex.join(args),
                 'stop_at':self.dbg.launch_stop,'profile':getattr(self,'_launch_profile','manual'),
-                'setup':getattr(self,'_launch_setup',[])})
+                'setup':getattr(self,'_launch_setup',[]), 'cwd':self.dbg.launch_options['cwd'],
+                'inherit':self.dbg.launch_options['inherit']})
             self._console("launched {}".format(program))
             if self.dbg.state:
                 self._console("[state] sha={}… ({} bp, {} comment, {} bookmark, "
                               "{} patch, {} watch)".format(
                                   self.dbg.state.sha256[:12], restored,
-                                  len(self.dbg.state.comments), len(self.dbg.state.bookmarks),
+                                  self.dbg.state.note_count('comment'), self.dbg.state.note_count('bookmark'),
                                   len(self.dbg.state.patches), len(self.dbg.state.watches)))
             self._maybe_start_interpose_reader()
             p = self.dbg.process
@@ -242,6 +249,7 @@ class Engine:
                     stage = "[loader] stopped before initializers" if self.dbg.is_stopped_before_initializers() else "[entry] stopped at entry"
                     self._console("{} {:#x}".format(stage, self.dbg.pc() or 0))
                     self._apply_launch_setup()
+                    investigation.checkpoint(self.dbg, self.tracer)
                     self._emit_state()
                     # Scanning the whole binary's string sections can take a beat
                     # on a large target; defer it so it never gates the first
@@ -284,15 +292,11 @@ class Engine:
             self._emit_fork_prompt()
 
     def _decision_stop(self, thread, bp_id):
-        self._decision_context = self.dbg.process_call_context(thread)
-        self._decision_context['decision_id'] = '{}:{}:{}:{}:{}'.format(
-            self._decision_context['pid'], self.dbg.process.GetStopID(), thread.GetThreadID(),
-            self._decision_context['pc'], bp_id)
+        self._decision_context = self.dbg.decision_context(thread, bp_id)
 
     def _record_decision(self, name, outcome, **details):
         try:
-            row = self.dbg.record_event('PROCESS', name, **self._decision_context,
-                                        outcome=outcome, **details)
+            row = self.dbg.decision_event(self._decision_context, name, outcome, **details)
             if row:
                 self._emit({'t': 'analysis_event', 'record': row})
         except OSError as error:
@@ -333,6 +337,8 @@ class Engine:
                 q.put_nowait({"t": "resync"})
 
     def _console(self, text: str, error: bool = False) -> None:
+        if self.dbg.run:
+            self.dbg.run.console(text)
         if len(text) > 65536:
             text = text[:65536] + "\n[console output shortened; use LLDB file output for a full dump]"
         with self._console_lock:
@@ -366,6 +372,16 @@ class Engine:
                                   if state["has_process"] else "none")
         state['process_id'] = dbg.process.GetProcessID() if state['has_process'] else 0
         state['stop_id'] = dbg.process.GetStopID() if state['has_process'] else 0
+        state['thread_id'] = str(frame.GetThread().GetThreadID()) if frame else None
+        state['frame_index'] = 0
+        if self._view_frame:
+            key, index = self._view_frame
+            if key == (state['process_id'], state['stop_id'], state['thread_id']) and frame:
+                frame = frame.GetThread().GetFrameAtIndex(index)
+                sp = state['sp'] = frame.GetSP()
+                state['frame_index'] = index
+            else:
+                self._view_frame = None
         from macdbg.core.session_controller import describe_stop
         dbg.record_visible_stop()
         state['instruction_trace'] = dbg.instruction_trace.status()
@@ -383,10 +399,19 @@ class Engine:
             state["exit_code"] = dbg.process.GetExitStatus()
 
         center = disasm_center if disasm_center is not None else self._disasm_follow
+        state['code_location'] = None
+        state['note_count'] = (dbg.state.note_count('comment') + dbg.state.note_count('bookmark')
+                               if dbg.state else 0)
+        if dbg.target and pc and state['process_state'] == 'stopped':
+            state['code_location'] = snapshot.code_location(dbg, center if center is not None else pc)
         if dbg.target and pc:
             rows = disasm_around(dbg.target, pc, count=400, read_mem=dbg.read_memory,
                                  center=center, frame=frame)
-            comments = dbg.state.comments if dbg.state else {}
+            comments = dict(dbg.state.comments) if dbg.state and not dbg._attached else {}
+            if dbg.state and dbg.state.annotations:
+                for row in investigation.notes(dbg)['notes']:
+                    if row['address'] and row['kind'] == 'comment':
+                        comments[int(row['address'], 16)] = row['text']
             bp_addrs = self._user_bp_addrs()
             for r in rows:
                 if comments:
@@ -402,10 +427,18 @@ class Engine:
             state["disasm"] = []
 
         self._annot_cache.clear()
-        reg_rows = collect_regs(frame, self._prev_regs, read_mem=dbg.read_memory,
+        # Refreshes at the same stop must not erase the last step's changes.
+        context = (dbg.run.id if dbg.run else None, state['thread_id'], state['frame_index'], state['stop_id'])
+        if context != self._register_context:
+            prior = self._register_context
+            self._register_baseline = self._prev_regs if prior and prior[:3] == context[:3] else {}
+            self._register_context = context
+        reg_rows = collect_regs(frame, self._register_baseline, read_mem=dbg.read_memory,
                                 target=dbg.target, annot_cache=self._annot_cache)
         state["registers"] = snapshot.regs_json(reg_rows)
         self._prev_regs = reg_snapshot(reg_rows)
+        if not self._register_baseline:
+            self._register_baseline = self._prev_regs
 
         if sp:
             base, data = self._centered_read(sp, 8)
@@ -441,14 +474,21 @@ class Engine:
         state["backtrace"] = [
             [idx, "{:#x}".format(fpc), fn or "", mod or ""]
             for idx, fpc, fn, mod in dbg.backtrace()]
-        state["patches"] = ([[i, "{:#x}".format(p.addr), p.orig.hex(" "),
+        from macdbg.core.patch_export import patch_id
+        state['run_id'] = dbg.run.id if dbg.run else None
+        state['sample_hash'] = dbg.state.sha256 if dbg.state else None
+        state['restart_warnings'] = dbg.restart_warnings
+        state['saved_patches'] = len(dbg.state.saved_patches) if dbg.state else 0
+        state['scan'] = {k:v for k,v in self._string_scan.items() if k != 'hits'}
+        state['simulation'] = dbg.offline_network.enabled
+        state["patches"] = ([[patch_id(dbg, p), "{:#x}".format(p.addr), p.orig.hex(" "),
                               p.new.hex(" "), len(p.new)]
                              for i, p in enumerate(dbg.state.patches)]
                             if dbg.state else [])
         state["strings"] = ([["bin", "{:#x}".format(a), len(s), s]
                              for a, s in self._strings_bin[:4000]]
-                            + [["live", "{:#x}".format(a), len(s), s]
-                               for a, s in self._strings_live[:4000]])
+                            + [["live", "{:#x}".format(a), len(s), s, hit['encoding'], hit['region']]
+                               for (a, s), hit in zip(self._strings_live, self._string_scan.get('hits', []))])
         state['memory_width'] = self._memory_width
         state['edit_history'] = self.workspace.history()
         if state['process_state']=='stopped':
@@ -794,6 +834,7 @@ class Engine:
             self._console("[anti-analysis] " + cloak_error, error=True)
             self._emit_state()
             return False
+        self._view_frame = None
         self._resuming = True
         if self._disasm_follow is not None:
             self._disasm_follow = None
@@ -909,6 +950,12 @@ class Engine:
         if not self.dbg.target or not self.dbg.target.IsValid():
             self._console("[restart] no target loaded", error=True)
             return
+        try:
+            self.dbg.prepare_restart(self.tracer)
+        except (RuntimeError, OSError, ValueError) as error:
+            self._console('[restart] ' + str(error), error=True)
+            return
+        self._reset_locations()
         self._pending_exec = self._pending_fork = None
         self._pending_exec_token = None
         self._forget_stop_event_identity()
@@ -919,6 +966,9 @@ class Engine:
         self._stop_interpose_reader()
         if self.tracer.returns:
             self.tracer.returns.clear()
+        if hasattr(self, 'trace_log'):
+            self.trace_log.reset()
+            self._trace_count = 0
         hidden = self._hidden_bp_ids() - self.dbg.script_exec.breakpoint_ids()
         for bid in hidden:
             self.dbg.set_bp_enabled(bid, False)
@@ -936,6 +986,9 @@ class Engine:
         self._disasm_follow = None
         proc = self.dbg.process
         if proc and proc.IsValid() and proc.GetState() == lldb.eStateStopped:
+            self._emit({"t": "trace_clear"})
+            for warning in self.dbg.restart_warnings:
+                self._console('[restart] ' + warning, error=True)
             self._console("[restart] relaunched, at entry {:#x}".format(self.dbg.pc() or 0))
             self._maybe_start_interpose_reader()
             self._emit_state()
@@ -976,7 +1029,11 @@ class Engine:
         addr = self._addr(a)
         if addr is None:
             return
+        before = self.dbg.pc()
         ok, msg = self.dbg.set_pc(addr)
+        if ok:
+            self.dbg.record_event('EDIT', 'Debugger register edit', register='pc',
+                                  before=hex(before), after=hex(addr))
         self._console("[set-pc] " + (msg or "pc → {:#x}".format(addr)))
         if ok:
             self._emit_state()
@@ -1009,7 +1066,23 @@ class Engine:
         self._console("[disasm] browsing {:#x} (Snap to return to pc)".format(addr))
         self._emit_state()
 
+    def _c_restore_view(self, a):
+        """Restore browsing only. Never select an execution thread or change PC."""
+        self.workspace.stopped()
+        if (not self.dbg.run or a.get('run_id') != self.dbg.run.id
+                or a.get('stop_id') != self.dbg.process.GetStopID()):
+            raise ValueError('This location belongs to a different run or stop')
+        center, memory = a.get('center'), a.get('memory')
+        if any(v is not None and (type(v) is not int or not 0 < v < (1 << 64))
+               for v in (center, memory)):
+            raise ValueError('Invalid navigation address')
+        self._disasm_follow, self._mem_follow = center, memory
+        self._mem_follow_len = 1
+        self._emit({**self._build_state(), 'restore_token':a['token']})
+        return {'restored':True}
+
     def _c_snap_pc(self, a):
+        self._view_frame = None
         if self.dbg.pc():
             self._c_follow_disasm({'addr':self.dbg.pc()})
         self._disasm_follow = None
@@ -1026,13 +1099,40 @@ class Engine:
         from macdbg.core.session_controller import analysis_command
         action = a.get('action')
         result = analysis_command(self.dbg,self.tracer,action,{k:v for k,v in a.items() if k != 'action'})
+        if action == 'patch_action' and a.get('operation') != 'list':
+            self.workspace.edits.clear()
+        if action == 'investigation' and a.get('operation') not in ('annotate','notes_import'):
+            return result
         if (action not in ('memory_map','memory_compare','analysis_events') and
                 (action not in ('signal_policy','related_processes','syscall_monitor','offline_network') or len(a)>1)):
             self._emit_state()
         return result
 
+    def _c_inspect_context(self, args):
+        self.workspace.stopped()
+        self.dbg.require_decision_resolved()
+        p = self.dbg.process
+        if args.get('run_id') != self.dbg.run.id or args.get('stop_id') != p.GetStopID():
+            raise ValueError('That stop is no longer current')
+        tid = int(args['tid'])
+        index = int(args.get('frame', 0))
+        thread = p.GetThreadByID(tid)
+        if not thread.IsValid() or not 0 <= index < thread.GetNumFrames():
+            raise ValueError('Thread or frame is no longer available')
+        frame = thread.GetFrameAtIndex(index)
+        if not frame.IsValid() or not self.dbg.select_thread(tid):
+            raise ValueError('Could not select thread')
+        thread.SetSelectedFrame(0)
+        self._view_frame = ((p.GetProcessID(), p.GetStopID(), str(tid)), index) if index else None
+        self._disasm_follow = frame.GetPC() if index else None
+        self._prev_regs = {}
+        self._emit_state()
+        return {'tid': str(tid), 'frame': index}
+
     def _c_workspace(self, a):
         action = a.get('action','')
+        if self._view_frame and action in ('edit_register', 'undo'):
+            raise ValueError('Return to frame 0 to edit live registers')
         result = self.workspace.command(action,{k:v for k,v in a.items() if k!='action'})
         if action not in ('preferences','symbols','references','instruction','graph','dump','breakpoints','edit_history','save_launch','remove_launch'):
             self._emit_state()
@@ -1059,6 +1159,8 @@ class Engine:
         self._emit_state()
 
     def _c_write_reg(self, a):
+        if self._view_frame:
+            raise ValueError('Return to frame 0 to edit live registers')
         name = a.get("name", "")
         try:
             v = int(str(a.get("value", "")), 0)
@@ -1069,6 +1171,8 @@ class Engine:
         self._emit_state()
 
     def _c_flip_flag(self, a):
+        if self._view_frame:
+            raise ValueError('Return to frame 0 to edit live flags')
         reg = a.get("reg", "")
         bit = int(a.get("bit", 0))
         frame = self.dbg.frame()
@@ -1081,17 +1185,15 @@ class Engine:
         self._emit_state()
 
     def _c_comment(self, a):
-        if not self.dbg.state:
-            return
+        if not self.dbg.state or not self.dbg.run:
+            raise ValueError('No sample state available')
+        if a.get('run_id', self.dbg.run.id) != self.dbg.run.id:
+            raise ValueError('That address belongs to a different run')
         addr = self._addr(a)
         text = (a.get("text") or "").strip()
         if addr is None:
             return
-        if text:
-            self.dbg.state.comments[addr] = text
-        else:
-            self.dbg.state.comments.pop(addr, None)
-        self.dbg.state.save()
+        investigation.annotate(self.dbg, 'comment', addr, text)
         self._emit_state()
 
     # -- breakpoints
@@ -1180,6 +1282,8 @@ class Engine:
         if not p or not p.IsValid() or p.GetState() != lldb.eStateStopped:
             self._console("[search] process not stopped", error=True)
             return
+        if a.get('run_id') and a['run_id'] != self.dbg.run.id:
+            raise ValueError('Refresh the memory map for this run')
         v = (a.get("text") or "").strip()
         if not v:
             if not self._search_hits:
@@ -1200,18 +1304,23 @@ class Engine:
         if needle is None:
             self._console("[search] could not parse {!r}".format(v), error=True)
             return
+        if 'addr' in a:
+            scope = 'region'
         self._console("[search] scope={} scanning {} byte(s)…".format(scope, len(needle)))
         found = self._run_scan(self.dbg.memory_search, needle, max_hits=64,
                                                total_budget_bytes=1024 * 1024 * 1024,
-                                               scope=scope)
+                                               scope='all' if 'addr' in a else scope,
+                                               address=a.get('addr'), size=a.get('size'))
         if found is None:
             return
         hits, scanned = found
+        self._scan_summary()
         if not hits:
             self._console("[search] no hits (scanned {} MB). Try 'all:'.".format(
                 scanned // (1024 * 1024)), error=True)
             self._search_hits = []
             self._search_last = needle
+            self._emit_state()
             return
         self._search_hits, self._search_last, self._search_pos = hits, needle, 0
         self._mem_follow, self._mem_follow_len = hits[0], len(needle)
@@ -1239,16 +1348,26 @@ class Engine:
                 pass
         return s.encode()
 
+    def _scan_summary(self):
+        stats = self.dbg.last_scan
+        self._console('[scan] PID {pid}, stop {stop_id}, {bytes_scanned} bytes, {reason}, '
+                      '{skipped_regions} regions skipped, {read_errors} read errors'.format(**stats))
+
     def _c_scan_strings(self, a):
         p = self.dbg.process
         if not p or not p.IsValid():
             return
+        if a.get('run_id') and a['run_id'] != self.dbg.run.id:
+            raise ValueError('Refresh the memory map for this run')
         self._console("[strings] scanning live memory…")
         try:
-            found = self._run_scan(self.dbg.scan_live_strings, min_len=8)
+            found = self._run_scan(self.dbg.scan_live_strings, min_len=5, encoding=a.get('encoding','utf8'),
+                                   address=a.get('addr'), size=a.get('size'))
             if found is None:
                 return
             self._strings_live = found
+            self._string_scan = self.dbg.last_scan
+            self._scan_summary()
         except Exception as e:
             self._console("[strings] scan failed: {}".format(e), error=True)
             return
@@ -1694,10 +1813,8 @@ class Engine:
         cl = cmd.lower()
         if any(cl == x or cl.startswith(x + " ") for x in self._RELAUNCH):
             self._forget_stop_event_identity()
-            self._flush_network()
-            p = self.dbg.process
-            if p and p.IsValid() and p.GetState() not in (lldb.eStateExited, lldb.eStateInvalid):
-                p.Kill()
+            self._console('Use Restart to launch a new verified run.', error=True)
+            return
         elif cl in self._DELALL:
             self.dbg.handle_command("breakpoint delete -f")
         ok, out, err = self.dbg.handle_command(cmd)
@@ -1739,7 +1856,8 @@ class Engine:
         stop_at = a.get("stop_at", "entry")
         if stop_at not in ("entry", "loader"):
             raise ValueError("stop_at must be entry or loader")
-        self.dbg.launch_stop = stop_at
+        from macdbg.core.launch import options
+        config = options(a.get('inherit', False), a.get('environment'), a.get('cwd'))
         import shlex
         args = shlex.split(a["args_text"]) if "args_text" in a else a.get("args") or []
         if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
@@ -1748,7 +1866,9 @@ class Engine:
         if profile not in ("manual", "intercept"):
             raise ValueError("unknown launch profile")
         self._launch_setup = launch_controls(a.get('setup', []), stop_at)
+        self.dbg.launch_stop = stop_at
         self._launch_profile = profile
+        self.dbg.launch_options = config
         self.program, self.program_args, self.attach_pid = path, args, None
         self._launch(path, args)
 
@@ -1763,12 +1883,23 @@ class Engine:
         for key in getattr(self, '_launch_setup', []):
             self._set_defense(key, True)
 
+    def _reset_locations(self):
+        self._search_last, self._search_hits, self._search_pos = None, [], 0
+        self._view_frame = None
+        self._strings_live = []
+        self._string_scan = {}
+        self._nav_history, self._nav_index = [], -1
+
     def _prepare_target_change(self):
         self._save_session()
+        self._reset_locations()
+        if hasattr(self, 'dbg') and self.dbg.run:
+            investigation.checkpoint(self.dbg, self.tracer)
         self._stop_interpose_reader()
         self._flush_network()
         if self.tracer.enabled:
             self.tracer.disable(self.dbg.target)
+        self.tracer.bindings = []
         self._pending_exec = self._pending_fork = None
         self._pending_exec_token = None
         self._resuming = False
@@ -1872,7 +2003,8 @@ class Engine:
         # Each native window owns its backend and attached-process lifecycle.
         # The parent debugger stays intact and independently controllable.
         child = subprocess.Popen([os.path.join(root, 'GUI', 'run.sh'), '--attach', str(pid)],
-                                 cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 cwd=root, env=dict(os.environ, MACDBG_PARENT_RUN=self.dbg.run.id),
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                  start_new_session=True)
         return {'window_process': child.pid, 'target': pid,
                 'note': 'Opening an independent debugger window. Attach success or failure is shown there.'}
@@ -1970,6 +2102,8 @@ class Engine:
 
 # ---- command + toggle tables (bound after class body) ------------------------
 Engine._COMMANDS = {
+    'inspect_context': Engine._c_inspect_context,
+    'restore_view': Engine._c_restore_view,
     'debug_child': Engine._c_debug_child,
     'instruction_trace': Engine._c_instruction_trace,
     'instruction_trace_run': Engine._c_instruction_trace_run,
@@ -2003,7 +2137,7 @@ Engine._COMMANDS = {
     "kill": Engine._c_kill,
 }
 Engine._SYNC = {"complete", "list_processes", "resolve_address", "trace_export", 'analysis', 'defense', 'view_options', 'workspace', 'write_mem', 'write_reg'}
-Engine._SYNC.add('instruction_trace')
+Engine._SYNC.update(('instruction_trace', 'inspect_context', 'comment', 'restore_view'))
 Engine._SYNC.add('debug_child')
 Engine._DEFENSE_TOGGLES = {
     "auto_clock": Engine._t_auto_clock,

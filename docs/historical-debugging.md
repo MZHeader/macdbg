@@ -2,11 +2,11 @@
 
 ## Instruction history
 
-History records single-instruction steps to a private, append-only JSONL file in the sample's dumps directory. Record starts a new history; Trace Run also starts recording if necessary. Trace Run stops on its instruction/time/address limit, a user breakpoint, signal, exception, thread change or recording error. Pause cancels automatic stepping. Ordinary Continue is explicitly recorded as a gap, not as an instruction trace.
+History records single-instruction steps to a private, append-only JSONL file in the [run's artifacts directory](investigations.md). Record starts a new history; Trace Run also starts recording if necessary. Trace Run stops on its instruction/time/address limit, a user breakpoint, signal, exception, thread change or recording error. Pause cancels automatic stepping. Ordinary Continue is explicitly recorded as a gap, not as an instruction trace.
 
 Each instruction contains its bytes, mnemonic, operands, module, symbol, thread, stop ID, registers before execution, changes at the following stop, and captured memory before/after. Supported memory operands include ordinary scalar, SIMD and pair loads/stores, including indexed addressing. Atomic/exclusive/SVE accesses are not inferred. Optional captured ranges supplement operand memory. Other threads and kernel work can run between stops; records do not establish exclusive causation for every observed change.
 
-The viewer reads saved records, not current process registers or memory. Its back/forward buttons and slider move the historical cursor without changing the live CPU. PC/value/text/access filters and Previous observed write help track a buffer or value through recorded execution. Following a historical address into the live CPU is a separate action; the code at that address may have changed since recording.
+The viewer reads saved records, not current process registers or memory. Its back/forward buttons and slider move the historical cursor without changing the live CPU. PC/value/text/access filters and Previous observed write help track a buffer or value through recorded execution. Follow Live checks the sample hash, resolves the recorded module UUID and offset and verifies the instruction bytes.
 
 Limits are 100,000 records, 128 MiB per recording, four optional 4 KiB ranges, 500 results per query and 5,000 records scanned per search page. Recording stops when its limit is reached. No rolling eviction silently discards the beginning. An incomplete final line in an imported recording is rejected. Old recordings remain available after a restart or new recording.
 

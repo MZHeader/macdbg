@@ -282,6 +282,15 @@ def _apply_identity_on_main() -> None:
     run loop is too early) and fix the app menu. Must run on the main thread."""
     _set_dock_icon()
     _rename_app_menu()
+    # pywebview's MenuAction has no key-equivalent parameter.
+    menu = _AppKit.NSApplication.sharedApplication().mainMenu()
+    view = menu.itemWithTitle_("View") if menu else None
+    if view and view.submenu():
+        for title, key in (("Zoom In", "+"), ("Zoom Out", "-"), ("Actual Size", "0")):
+            item = view.submenu().itemWithTitle_(title)
+            if item:
+                item.setKeyEquivalent_(key)
+                item.setKeyEquivalentModifierMask_(_AppKit.NSEventModifierFlagCommand)
 
 
 def _after_start(*_args) -> None:
@@ -357,8 +366,17 @@ def _build_menu():
             MenuAction("Analysis Setup…", lambda: post("ui", {"action": "defenses"})),
         ]),
         Menu("View", [
+            MenuAction("Zoom In", lambda: post("ui", {"action": "zoom", "step": 1})),
+            MenuAction("Zoom Out", lambda: post("ui", {"action": "zoom", "step": -1})),
+            MenuAction("Actual Size", lambda: post("ui", {"action": "zoom", "step": 0})),
+            MenuSeparator(),
+            MenuAction("Toggle Sidebar", lambda: post("ui", {"action":"toggle_sidebar"})),
+            MenuAction("Focus View / Restore Layout", lambda: post("ui", {"action":"focus_view"})),
+            MenuSeparator(),
             MenuAction("CPU", lambda: post("ui", {"action":"view","view":"cpu"})),
             MenuAction("Activity", lambda: post("ui", {"action":"view","view":"activity"})),
+            MenuAction("API Trace", lambda: post("ui", {"action":"view","view":"trace"})),
+            MenuAction("Runs", lambda: post("ui", {"action":"view","view":"runs"})),
             MenuAction("History", lambda: post("ui", {"action":"view","view":"history"})),
             MenuAction("Graph", lambda: post("ui", {"action":"view","view":"graph"})),
             MenuAction("Symbols", lambda: post("ui", {"action":"view","view":"symbols"})),
@@ -366,7 +384,7 @@ def _build_menu():
             MenuAction("LLDB Command Palette…", lambda: post("ui", {"action": "lldb_palette"})),
             MenuAction("Find in Memory…", lambda: post("ui", {"action": "find"})),
             MenuAction("Go to Address…", lambda: post("ui", {"action": "goto"})),
-            MenuAction("Snap Disasm to PC", lambda: post("snap_pc")),
+            MenuAction("Return to PC", lambda: post("ui", {"action":"return_pc"})),
             MenuAction("Scan Live Strings", lambda: post("scan_strings")),
         ]),
     ]

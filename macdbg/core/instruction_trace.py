@@ -87,6 +87,7 @@ class InstructionTrace:
         os.makedirs(directory, exist_ok=True)
         path = os.path.join(directory, 'instructions-{}.jsonl'.format(uuid.uuid4().hex[:16]))
         metadata = {'type': 'header', 'schema': SCHEMA, 'timestamp': now(), 'coverage': COVERAGE,
+                    'run_id': self.dbg.run.id if self.dbg.run else None,
                     'pid': p.GetProcessID(), 'triple': self.dbg.target.GetTriple(),
                     'binary': self.dbg.state.binary_path if self.dbg.state else '',
                     'sha256': self.dbg.state.sha256 if self.dbg.state else '',
@@ -118,7 +119,8 @@ class InstructionTrace:
         result = []
         for module in self.dbg.target.module_iter():
             base = module.GetObjectFileHeaderAddress().GetLoadAddress(self.dbg.target)
-            result.append({'path': str(module.GetFileSpec()), 'uuid': module.GetUUIDString() or '',
+            unslid = module.GetObjectFileHeaderAddress().GetFileAddress()
+            result.append({'unslid': hex(unslid), 'slide': hex(base-unslid), 'path': str(module.GetFileSpec()), 'uuid': module.GetUUIDString() or '',
                            'base': hex(base), 'triple': module.GetTriple()})
         return result
 
@@ -209,6 +211,11 @@ class InstructionTrace:
                'operands': instruction.GetOperands(self.dbg.target), 'comment': instruction.GetComment(self.dbg.target),
                'symbol': symbol, 'module': str(module.GetFileSpec()) if module.IsValid() else '',
                'memory_coverage': 'decoded operand' if access and memory and memory[0]['access'] != 'snapshot' else 'no supported memory operand decoded'}
+        from .investigation import location
+        try:
+            row['location'] = location(self.dbg, address)
+        except ValueError:
+            pass
         if row['mnemonic'].startswith('bl') or row['mnemonic'].startswith('ret'):
             row['backtrace'] = [{'pc': hex(f.GetPC()), 'function': f.GetFunctionName() or ''}
                                 for f in list(frame.GetThread())[:12]]
@@ -275,7 +282,7 @@ class InstructionTrace:
 
     @synchronized
     def status(self):
-        return {'recording': self.enabled, 'path': self.path, 'total': len(self.offsets),
+        return {'recording': self.enabled, 'sha256': self.metadata.get('sha256'), 'path': self.path, 'total': len(self.offsets),
                 'error': self.error, 'readonly': self.readonly, 'coverage': COVERAGE,
                 'automatic': bool(self.run), 'remaining': self.run['remaining'] if self.run else 0}
 

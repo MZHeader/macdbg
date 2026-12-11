@@ -5,6 +5,18 @@ Omit `--json` for commands without arguments. Addresses and integer fields accep
 JSON numbers or numeric strings such as `"0x100004000"`. Use runtime addresses
 from the current session; ASLR makes addresses from a previous launch unreliable.
 
+## Run evidence
+
+Launch uses a minimal environment. Place `--cwd`, repeatable `--env NAME=value` or `--inherit-env` before the executable. Restart creates a new run. Check `status.run_id` and `restart_warnings` before reusing results. Retire trace cursors on a new run. Use the structured restart command for relaunches.
+
+```sh
+./agent.sh cmd inspect investigation --json '{"operation":"list"}'
+./agent.sh cmd inspect investigation --json '{"operation":"export"}'
+./agent.sh cmd inspect investigation --json '{"operation":"notes"}'
+```
+
+See [Investigations](../../../docs/investigations.md) for comparison, notes exchange, memory evidence and patch actions. Memory searches and live string scans accept `addr` plus `size` for a range. Check `coverage.reason` and the byte count. Live string encodings include `utf8`, `utf16` and `both`.
+
 ## Inspect and edit a stopped process
 
 | Command | Arguments / result |

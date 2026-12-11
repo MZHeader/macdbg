@@ -114,6 +114,9 @@
       }
     };
     query.oninput = filter.onchange = () => {first=0;anchor=null;draw();};
-    return {update(apiRows, analysisRows) {trace = apiRows; events = analysisRows; draw();}, draw};
+    return {
+      capture:()=>({selected,first,anchor}),
+      restore(value){ ({selected,first,anchor}=value); },
+      update(apiRows, analysisRows) {trace = apiRows; events = analysisRows; draw();}, draw};
   };
 })();

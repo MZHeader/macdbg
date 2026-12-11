@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import struct
 import shutil
 import subprocess
 import uuid
@@ -47,10 +48,10 @@ class PatchExporter:
         if digest != self.dbg.state.sha256: raise ValueError('Original binary changed on disk; reload before exporting')
         return path, data, MachO(data), digest
 
-    def manifest(self):
+    def manifest(self, patches=None, verify_live=True):
         path, data, image, digest = self.source()
         entries = []
-        for patch in normalized(self.dbg.state.patches):
+        for patch in normalized(self.dbg.state.patches if patches is None else patches):
             address, new, original = patch['address'], bytes(patch['new']), bytes(patch['original'])
             resolved = self.dbg.target.ResolveLoadAddress(address)
             module = resolved.GetModule()
@@ -59,7 +60,7 @@ class PatchExporter:
             offset = image.file_offset(resolved.GetFileAddress(), len(new))
             if data[offset:offset + len(new)] != original:
                 raise ValueError('Original bytes differ at {:#x}; runtime relocations or stale patches cannot be exported'.format(address))
-            if self.dbg.read_memory(address, len(new)) != new:
+            if verify_live and self.dbg.read_memory(address, len(new)) != new:
                 raise ValueError('Live patch changed at {:#x}; refresh the patch set'.format(address))
             for start in range(0, len(new), MAX_PATCH_BYTES):
                 end = start + MAX_PATCH_BYTES
@@ -109,6 +110,9 @@ class PatchExporter:
     def import_manifest(self, path, apply=False):
         if os.path.getsize(path) > MAX_MANIFEST_BYTES: raise ValueError('Manifest exceeds 1 MiB')
         with open(path) as stream: manifest = json.load(stream)
+        return self.apply_manifest(manifest, apply, path)
+
+    def apply_manifest(self, manifest, apply, path='saved patches'):
         source, data, image, digest = self.source()
         if manifest.get('schema') != SCHEMA or manifest.get('sha256') != digest:
             raise ValueError('Manifest does not match the original binary hash')
@@ -142,3 +146,46 @@ class PatchExporter:
             for address, original, new in checked: self.dbg._record_patch(address, original, new)
             self.dbg.record_event('EDIT', 'Applied verified patch manifest', manifest=path, patches=len(checked))
         return {'patches': [{'address': hex(a), 'original': old.hex(), 'new': new.hex()} for a, old, new in checked], 'applied': bool(apply)}
+
+
+def patch_id(dbg, patch):
+    digest = hashlib.sha256()
+    digest.update(dbg.run.id.encode())
+    digest.update(struct.pack('<QQ', patch.addr, len(patch.orig)))
+    digest.update(patch.orig)
+    digest.update(patch.new)
+    return digest.hexdigest()
+
+
+def manage(dbg, operation, run_id, token=None):
+    if not dbg.run or dbg.run.id != run_id or dbg.process.GetState() != lldb.eStateStopped:
+        raise ValueError('Patch action requires the original paused run')
+    dbg.require_decision_resolved()
+    state = dbg.state
+    if operation == 'list':
+        return {'active': [{'token': patch_id(dbg,p), 'address':hex(p.addr),
+                            'original':p.orig.hex(), 'new':p.new.hex()} for p in state.patches],
+                'saved': len(state.saved_patches)}
+    if operation == 'revert':
+        index = next((i for i, p in enumerate(state.patches) if patch_id(dbg, p) == token), -1)
+        patch = state.patches[index] if index >= 0 else None
+        ok, message = dbg.revert_patch(index)
+        if not ok:
+            raise ValueError(message)
+    elif operation == 'discard':
+        state.saved_patches = []
+    elif operation == 'reapply':
+        if state.patches or not state.saved_patches or dbg._attached:
+            raise ValueError('Reapply requires a clean launch and a saved patch set')
+        # Only allow unchanged original bytes from the verified main file.
+        exporter = PatchExporter(dbg)
+        manifest = exporter.manifest(patches=state.saved_patches, verify_live=False)
+        exporter.apply_manifest(manifest, True)
+    else:
+        raise ValueError('Unknown patch action')
+    details = {'address':hex(patch.addr), 'before':patch.new.hex(),
+               'after':patch.orig.hex()} if operation == 'revert' else {}
+    dbg.record_event('EDIT', 'Patch ' + operation, token=token, **details)
+    if not state.save():
+        raise RuntimeError('Patch action completed but saving state failed')
+    return {'operation': operation}

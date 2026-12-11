@@ -13,12 +13,17 @@
       const dumps=Array.from({length:4},()=>({addr:null,history:[],index:-1,data:null,request:0,scroll:0}));
       const keys=()=>M.bindings(settings.shortcuts);
       const paused=()=>state && state.process_state==='stopped';
-      const advanced=window.MacdbgAdvanced.create({...u,showView,paused,address:()=>address(),toast:text=>toast(text),dialog,button});
+      const shell=window.MacdbgShell.create({
+        ...u, capture, restore, save:patch=>call('appearance',patch),
+        shortcut:name=>(keys()[name]||'').replace('Mod+','⌘')
+      });
+      const advanced=window.MacdbgAdvanced.create({...u,showView,paused,historical:shell.historical,address:()=>address(),toast:text=>toast(text),dialog,button});
+      const investigation=window.MacdbgInvestigation({...u,paused,address:()=>address(),dialog,button});
       const address=()=>u.selected()==null ? (state && (state.disasm_center==null?state.pc:state.disasm_center)) : u.selected();
-      function toast(text) {
+      function toast(text, duration=4500) {
         let node=$('.workspace-toast'); if (node) node.remove();
         node=document.createElement('div');node.className='workspace-toast';node.textContent=text;document.body.appendChild(node);
-        setTimeout(()=>node.remove(),4500);
+        setTimeout(()=>node.remove(),duration);
       }
       function dialog(title,html) {
         const content=document.createElement('div');content.innerHTML=html;
@@ -33,6 +38,20 @@
       async function saveSettings(patch) {
         const result=await call('preferences',patch);
         if (result) {settings=result.settings;recent=result.recent;launches=result.launches;applySettings();}
+      }
+      let zoom = 100, zoomTimer;
+      function applyZoom(percent) {
+        zoom = percent;
+        document.documentElement.style.setProperty('--ui-scale', String(zoom / 100));
+        const label = $('#zoom-level');
+        if (label) label.textContent = zoom + '%';
+      }
+      function zoomBy(step) {
+        applyZoom(M.zoomLevel(zoom, step));
+        requestAnimationFrame(()=>u.recenter());
+        toast('Zoom ' + zoom + '%', 900);
+        clearTimeout(zoomTimer);
+        zoomTimer = setTimeout(() => call('preferences',{ui_zoom:zoom}), 150);
       }
       function applySettings() {
         const root=document.documentElement.style;
@@ -64,24 +83,59 @@
         requestAnimationFrame(()=>u.recenter());
         decorateTables();
       }
-      function showView(name) {
-        if (name === 'analysis') name = 'activity';
+      let restoring=null, serial=0;
+      function capture(name) {
+        if (name==='history') return {record:advanced.capture()};
+        if (name==='graph') return {graphAddress:address(),overview,zoom:$('#graph-zoom').value};
+        if (name==='symbols') return {symbolPage:symbolNext,symbolQuery};
+        if (name==='references') return {referenceNext,referenceQuery};
+        if (name!=='cpu') return u.captureTool(name);
+        return {
+          run:state?.run_id, center:state?.disasm_center ?? null, selected:u.selected(),
+          dump:activeDump, memory:dumps[activeDump].addr, selection:selection && {...selection},
+          anchor, memoryScroll:$('#memory').scrollTop, stop:state?.stop_id
+        };
+      }
+      function restore(item) {
+        if(item.record)advanced.restore(item.record);
+        u.restoreTool(item);
+        showView(item.view,'restore');
+        if(!paused())return;
+        if(item.view==='graph'){
+          overview=item.overview;
+          $('#graph-zoom').value=item.zoom;
+          $('#graph-zoom').oninput();
+          loadGraph(false,item.graphAddress).then(()=>shell.restoreScroll(item));
+        }
+        if(item.view==='symbols'){
+          if(item.symbolPage===symbolNext && item.symbolQuery===symbolQuery) shell.restoreScroll(item);
+          else loadSymbols(false).then(()=>shell.restoreScroll(item));
+        }
+        if(item.view==='references' && item.referenceNext && item.referenceQuery!==referenceQuery)
+          loadReferences(false).then(()=>shell.restoreScroll(item));
+        if(item.view!=='cpu' || item.run!==state.run_id)return;
+        // Never interpret stale anonymous addresses or byte selections at a later stop.
+        if(item.stop!==state.stop_id) {
+          toast('The stop changed. Showing the current CPU state.');
+          return;
+        }
+        const token=++serial;
+        restoring={item,token};
+        u.cmdSync('restore_view',{run_id:item.run,stop_id:item.stop,token,center:item.center,memory:item.memory})
+          .then(result=>{if(!result && restoring?.token===token)restoring=null;});
+      }
+      function showView(name,mode='view') {
+        if(name==='analysis')name='activity';
+        if(!shell.enter(name,mode))return;
+        restoring=null;
         view=name;
-        $('#navigator').open=false;
-        const destination = ['activity','trace'].includes(name) ? 'activity' : name === 'history' ? 'history' : 'cpu';
-        const label = document.querySelector('[data-bottab="'+name+'"]')?.textContent;
-        $('#current-tool').textContent = name === destination ? '' : (label || name);
-        if (name === 'regions') u.refreshRegions();
+        if(name==='runs')investigation.refresh();
+        if (name === 'regions' && paused()) u.refreshRegions();
         $('#cpu-workspace').classList.toggle('hidden',name!=='cpu');
         $('#tool-workspace').classList.toggle('hidden',name==='cpu');
-        $$('#bot-tabs .tab').forEach(tab=>{
-          const active=tab.dataset.bottab===destination;
-          tab.classList.toggle('active',active);
-          if(active) tab.setAttribute('aria-current','page'); else tab.removeAttribute('aria-current');
-        });
         $$('.tabbody > [id^="tb-"]').forEach(p=>p.classList.toggle('hidden',p.id!=='tb-'+name));
-        if(name==='symbols') loadSymbols(false);
-        if(name==='graph') loadGraph();
+        if(name==='symbols' && mode!=='restore')loadSymbols(false);
+        if(name==='graph' && mode!=='restore') loadGraph();
         if(name==='references' && state && !$('#reference-address').value) $('#reference-address').value=hx(address());
         if(name==='cpu') {renderDump();selectionInfo();}
         decorateTables();
@@ -91,7 +145,8 @@
       }
       function setConsole(open) {settings.console_open=open;applySettings();saveSettings({console_open:open});if(open)$('#cmd').focus();}
       function paneForMemory(which) {return which==='memory'?0:Math.max(0,Number(which.replace('watch','')));}
-      function selectDump(which) {
+      function selectDump(which, viaTab=false) {
+        if(viaTab && activeDump!==paneForMemory(which))shell.enter('cpu','tab');
         dumps[activeDump].scroll=$('#memory').scrollTop;
         activeDump=typeof which==='number'?which:paneForMemory(which);
         if(activeDump>3)activeDump=0;
@@ -107,7 +162,7 @@
       function followMemory(value,slot=activeDump) {
         if(!paused()){toast('Pause the target to follow live memory.');return;}
         if(!Number.isSafeInteger(Number(value))||Number(value)<0){toast('Tagged or noncanonical pointer — resolve its address before following it.');return;}
-        activeDump=slot;showView('cpu');
+        showView('cpu','jump');
         const model=dumps[slot];M.historyPush(model,Number(value));selection=null;anchor=null;
         lastFollow=Number(value);selectDump(slot);
       }
@@ -195,17 +250,61 @@
         const result=await call('dump',{address:hx(sp),size:256});
         if(!result || request!==stackRequest || state.process_id!==pid)return;
         $('#stack').innerHTML=result.annotations.map(r=>`<div class="stack-row${r.offset===0?' at-sp':''}"><span class="dim">SP+${r.offset.toString(16)}</span><span class="c-addr">${hx(sp+r.offset)}</span><span data-follow="${esc(r.value)}" class="c-addr">${esc(r.value)}</span><span class="stack-symbol c-str" title="${esc(r.text)}">${esc(r.text)}</span></div>`).join('')||'<div class="empty-note">Stack unreadable.</div>';
-        $$('#stack [data-follow]').forEach(node=>node.ondblclick=()=>{showView('cpu');u.cmd('follow_disasm',{addr:node.dataset.follow});});
+        $$('#stack [data-follow]').forEach(node=>node.ondblclick=()=>{u.cmd('follow_disasm',{addr:node.dataset.follow});});
       }
+      let expandedCall = null;
       function renderInfo(info) {
-        if(!info)return;
+        shell.location(info?.location || state.code_location);
+        const useful=info && info.has_context!==false;
+        $('#instruction-info').classList.toggle('hidden',!useful);
+        if(!useful){$('#instruction-info').replaceChildren();return;}
         $('#instruction-info').innerHTML=`<div class="info-heading">${info.live?'Live at PC':'Static selection'} · ${hx(info.addr)} ${esc((info.mn||'')+' '+(info.ops||''))}</div><div class="info-lines">${(info.lines||[]).map(line=>`<span title="${esc(line)}">${esc(line)}</span>`).join('')}</div><div class="info-links">${(info.links||[]).map((link,i)=>`<button class="mini" data-info-link="${i}">${esc(link.label)}</button>`).join('')}</div>`;
+        const panel = $('#instruction-info');
+        const call = info.lines?.find(line => line.startsWith('Call: '));
+        if (call && info.links?.length === 1 && info.mn === 'bl') {
+          // The call name itself follows the target. Don't repeat long symbols.
+          const label = Array.from(panel.querySelectorAll('.info-lines span')).find(n => n.textContent === call);
+          const link = panel.querySelector('[data-info-link]');
+          link.textContent = call.replace(/\(.*\)$/, '()');
+          link.title = call + ' · Follow in disassembly';
+          if (info.call_registers) {
+            label.remove();
+            panel.querySelector('.info-heading').append(link);
+          } else {
+            label.replaceWith(link);
+          }
+        }
+        const registers = info.call_registers || [];
+        if (registers.length) {
+          const key = [state.run_id,state.stop_id,state.thread_id,info.addr].join('/');
+          const values = document.createElement('div');
+          values.className = 'info-lines call-registers';
+          const toggle = button(values, '', () => {
+            expandedCall = expandedCall === key ? null : key;
+            draw();
+          }, 'mini');
+          toggle.title = 'Raw ARM64 registers. The call signature is unknown.';
+          const nonzero = registers.filter(r => !r.zero);
+          function draw() {
+            const open = expandedCall === key;
+            const shown = open ? registers : nonzero.slice(0,3);
+            toggle.textContent = open ? 'Collapse' : 'Show x0–x7';
+            toggle.setAttribute('aria-expanded', String(open));
+            values.replaceChildren(toggle,...shown.map(r => {
+              const span = document.createElement('span');
+              span.textContent = span.title = r.text;
+              return span;
+            }));
+          }
+          draw();
+          panel.append(values);
+        }
         $$('#instruction-info [data-info-link]').forEach(b=>b.onclick=()=>{const link=info.links[+b.dataset.infoLink];if(link.pane==='memory')followMemory(link.addr);else u.cmd('follow_disasm',{addr:link.addr});});
       }
       async function selected(addr) {
         selectedOperand=null;
         if(!paused())return;
-        if(addr===state.pc){++infoRequest;renderInfo(state.instruction_info);return;}
+        if(addr===state.pc && !state.disasm_center){++infoRequest;renderInfo(state.instruction_info);return;}
         const request=++infoRequest,result=await call('instruction',{address:hx(addr)});
         if(request===infoRequest && result)renderInfo(result);
       }
@@ -261,6 +360,10 @@
       async function compare(result=null,navigate=true) {
         const request=++comparisonRequest;result=result||await u.analysis('memory_compare',{id:comparisonId&&!navigate?comparisonId:$('#memory-baseline').value});if(!result||request!==comparisonRequest)return;comparisonId=result.id;
         const panel=$('#dump-comparison');panel.classList.remove('hidden');panel.innerHTML='<button class="mini" id="close-comparison">Close comparison</button><p>'+result.changed_bytes+' changed bytes'+(result.complete?'':' · partial read')+'</p>'+result.changes.map(r=>`<div class="diff-row"><b>${esc(r.addr)}</b><div class="diff-before">Before ${esc(r.before)}</div><div class="diff-after">After  ${esc(r.after)}</div></div>`).join('')+'<b>New strings</b><pre>'+esc(result.strings_added.map(s=>s.addr+' '+s.text).join('\n')||'(none)')+'</pre>';
+        button(panel,'Export full comparison',async()=>{
+          const saved=await u.analysis('memory_export',{id:result.id});
+          if(saved) dialog('Saved comparison','<p class="file-path">'+esc(saved.path)+'</p>');
+        },'mini');
         $('#close-comparison').onclick=()=>{comparisonId=null;comparisonRequest++;panel.classList.add('hidden');};
         const baseline=(state.memory_analysis.snapshots||[]).find(s=>s.id===result.id);if(baseline&&navigate)followMemory(baseline.addr);
       }
@@ -268,29 +371,49 @@
         const names=(state.modules||[]).map(m=>m[0]);
         ['#symbol-module','#reference-module'].forEach(id=>{const select=$(id),previous=select.value;if(select.dataset.modules===JSON.stringify(names))return;select.dataset.modules=JSON.stringify(names);select.innerHTML=names.map(n=>`<option>${esc(n)}</option>`).join('');if(names.includes(previous))select.value=previous;});
       }
+      let symbolQuery='';
       async function loadSymbols(more) {
         if(!paused())return;
         if(!more){symbols=[];symbolNext=0;}
         const request=++symbolRequest,pid=state.process_id;
-        const result=await call('symbols',{query:$('#symbol-search').value,module:$('#symbol-module').value,offset:symbolNext});
+        const args={query:$('#symbol-search').value,module:$('#symbol-module').value,offset:symbolNext};
+        const result=await call('symbols',args);
         if(!result || request!==symbolRequest || pid!==state.process_id)return;
+        symbolQuery=JSON.stringify([args.module,args.query]);
         symbols=symbols.concat(result.rows).slice(-2000);symbolNext=result.next;$('#symbol-more').disabled=result.complete;$('#symbol-count').textContent=symbols.length+' latest matches · scanned '+result.next+'/'+result.total;
         $('#symbol-table').innerHTML='<thead><tr><th>Symbol</th><th>Address</th><th>Kind</th><th>Actions</th></tr></thead><tbody>'+symbols.map((s,i)=>`<tr><td>${esc(s.name)}</td><td>${hx(s.addr)}</td><td>${esc(s.kind)}</td><td><button class="mini" data-symbol-follow="${i}">Follow</button><button class="mini" data-symbol-refs="${i}">References</button></td></tr>`).join('')+'</tbody>';
-        $$('[data-symbol-follow]').forEach(b=>b.onclick=()=>{showView('cpu');const symbol=symbols[+b.dataset.symbolFollow];if(symbol.kind==='data')followMemory(symbol.addr);else u.cmd('follow_disasm',{addr:symbol.addr});});
+        $$('[data-symbol-follow]').forEach(b=>b.onclick=()=>{const symbol=symbols[+b.dataset.symbolFollow];if(symbol.kind==='data')followMemory(symbol.addr);else u.cmd('follow_disasm',{addr:symbol.addr});});
         $$('[data-symbol-refs]').forEach(b=>b.onclick=()=>openReferences(symbols[+b.dataset.symbolRefs].addr));decorateTables();
       }
-      function openReferences(addr=address()) {$('#reference-address').value=hx(addr);showView('references');loadReferences(false);}
+      function openReferences(addr=address()) {
+        showView('references');
+        if (!paused()) {toast('Pause a target to inspect references.');return;}
+        $('#reference-address').value=hx(addr);
+        loadReferences(false);
+      }
+      let referenceQuery='', referenceRequest=0;
       async function loadReferences(more) {
         if(!paused())return;if(!more){references=[];referenceNext=0;}
+        const run=state.run_id, token=++referenceRequest;
         $('#find-references').disabled=true;$('#reference-more').disabled=true;
-        const result=await call('references',{address:$('#reference-address').value,module:$('#reference-module').value,offset:referenceNext});
-        $('#find-references').disabled=false;if(!result)return;
+        const args={address:$('#reference-address').value,module:$('#reference-module').value,offset:referenceNext};
+        const result=await call('references',args);
+        if(token!==referenceRequest)return;
+        $('#find-references').disabled=false;if(!result||run!==state.run_id)return;
+        referenceQuery=JSON.stringify([args.module,args.address]);
         references=references.concat(result.rows).slice(-4096);referenceNext=result.next;$('#reference-more').disabled=result.complete;
         $('#reference-coverage').textContent=result.coverage+' · '+references.length+' latest matches · '+referenceNext+' bytes scanned'+(result.complete?(result.coverage_complete?' · complete':' · incomplete scan stopped'):' · more code remains');
         $('#reference-table').innerHTML='<thead><tr><th>Address</th><th>Instruction</th><th>Evidence</th></tr></thead><tbody>'+references.map(r=>`<tr data-ref="${r.addr}"><td>${hx(r.addr)}</td><td>${esc(r.mn+' '+r.ops)}</td><td>${esc(r.kind)}</td></tr>`).join('')+'</tbody>';
-        $$('[data-ref]').forEach(r=>r.ondblclick=()=>{showView('cpu');u.cmd('follow_disasm',{addr:r.dataset.ref});});decorateTables();
+        $$('[data-ref]').forEach(r=>r.ondblclick=()=>{u.cmd('follow_disasm',{addr:r.dataset.ref});});decorateTables();
       }
-      async function loadGraph(more=false) {if(!paused())return;const result=await call('graph',{address:hx(address()),limit:+$('#graph-limit').value,offset:more===true&&graph?graph.next||0:0});if(result){graph=result;$('#graph-more').disabled=result.next==null;renderGraph();}}
+      let graphRequest=0;
+      async function loadGraph(more=false,at=address()) {
+        if(!paused() || at==null)return;
+        const token=++graphRequest,run=state.run_id;
+        const result=await call('graph',{address:hx(at),limit:+$('#graph-limit').value,offset:more===true&&graph?graph.next||0:0});
+        if(!result||token!==graphRequest||run!==state.run_id)return;
+        graph=result;$('#graph-more').disabled=result.next==null;renderGraph();
+      }
       function renderGraph() {
         if(!graph)return;
         $('#graph-title').textContent=graph.name||'Function graph';$('#graph-coverage').textContent=graph.coverage+(graph.truncated?' · bounded / incomplete function range':'');
@@ -305,7 +428,7 @@
         });
         graph.edges.forEach(edge=>{const a=positions.get(edge.from),b=positions.get(edge.to);if(!a||!b)return;const color=edge.source!=='decoded'?'var(--violet)':edge.kind==='taken'?'var(--g-taken)':edge.kind==='fallthrough'?'var(--g-not)':'var(--blue)';const x=a.x+a.w/2,ex=b.x+b.w/2,sy=a.y+a.h,ey=b.y;paths+=`<path d="M${x},${sy} C${x},${sy+25} ${ex},${ey-25} ${ex},${ey}" fill="none" stroke="${color}" stroke-width="${edge.active?4:2}" opacity="${edge.active===false ? 0.35 : 1}" ${edge.source!=='decoded'?'stroke-dasharray="5 4"':''} marker-end="url(#arrow)"/>`;});
         $('#graph-canvas').style.width=canvasWidth+'px';$('#graph-canvas').style.height=(y+20)+'px';$('#graph-canvas').innerHTML=`<svg width="${canvasWidth}" height="${y+20}"><defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8" fill="#9eacbd"/></marker></defs>${paths}</svg>`+html;
-        $$('[data-graph-follow]').forEach(n=>n.ondblclick=()=>{showView('cpu');u.cmd('follow_disasm',{addr:n.dataset.graphFollow});});
+        $$('[data-graph-follow]').forEach(n=>n.ondblclick=()=>{u.cmd('follow_disasm',{addr:n.dataset.graphFollow});});
       }
       const handlers = {
         trace_scope: ()=>u.cmd('trace_scope'),
@@ -325,8 +448,10 @@
         run_to: ()=>u.doAct('run_to'),
         follow: followOperand,
         snap_pc: ()=>u.cmd('snap_pc'),
-        back: ()=>u.cmd('navigate_history',{direction:'back'}),
-        forward: ()=>u.cmd('navigate_history',{direction:'forward'}),
+        back: ()=>shell.travel(-1),
+        forward: ()=>shell.travel(1),
+        focus: ()=>shell.toggleFocus(),
+        sidebar: ()=>$('#sidebar-toggle').click(),
         comment: ()=>u.editComment(address()),
         find: ()=>u.findInMemory(),
         goto: ()=>u.focusGoto(),
@@ -347,7 +472,11 @@
         actions: ()=>openActions(),
       };
       const ACTIONS=[
-        ...['cpu','activity','threads','callstack','modules','patches','regions','strings','breakpoints','trace'].map(name => [
+        ['zoom_in','Zoom in (⌘+)',()=>zoomBy(1)],
+        ['zoom_out','Zoom out (⌘−)',()=>zoomBy(-1)],
+        ['zoom_reset','Actual size (⌘0)',()=>zoomBy(0)],
+        ['notes','Comments and bookmarks',investigation.showNotes],
+        ...['cpu','activity','runs','threads','callstack','modules','patches','regions','strings','breakpoints','trace'].map(name => [
           'view_'+name,'Open '+({regions:'memory map',callstack:'call stack',trace:'API Trace',cpu:'CPU'}[name] || name),()=>showView(name)]),
         ...Object.entries(M.ACTION_INFO).map(([name,[label]])=>[name,label,handlers[name]])
       ];
@@ -360,10 +489,17 @@
       }
       function openSettings() {
         const dlg=dialog('Workspace settings',`<div class="form-grid"><label>Font size<input class="m-input" type="number" min="10" max="22" id="pref-font" value="${settings.font_size||13}"/></label><label>Console height<input class="m-input" id="pref-console-height" type="number" min="90" max="600" value="${settings.console_height||180}"/></label><label><input type="checkbox" id="pref-keybar" ${settings.show_shortcuts?'checked':''}/> Show shortcut strip</label><label>Shortcut profile<select class="m-input" id="pref-profile"><option value="custom">Current/custom</option><option value="mac">Mac defaults</option><option value="x64">x64dbg-style</option></select></label></div><p class="m-hint">Click a shortcut field and press the desired key combination. Backspace clears a binding; Escape cancels the dialog. Layout and preferences survive app restarts.</p><div class="shortcut-grid">${ACTIONS.filter(a=>a[0] in M.DEFAULT_KEYS).map(a=>`<label>${esc(a[1])}</label><input class="m-input key-binding" readonly data-binding="${a[0]}" value="${esc(keys()[a[0]])}"/>`).join('')}</div>`);
+        const zoomTools = document.createElement('div');
+        zoomTools.className = 'view-toolbar';
+        zoomTools.innerHTML = 'Interface zoom <strong id="zoom-level">'+zoom+'%</strong>';
+        button(zoomTools,'Smaller ⌘−',()=>zoomBy(-1),'mini');
+        button(zoomTools,'Larger ⌘+',()=>zoomBy(1),'mini');
+        button(zoomTools,'Actual size ⌘0',()=>zoomBy(0),'mini');
+        dlg.body.prepend(zoomTools);
         $$('.key-binding').forEach(input=>input.onkeydown=e=>{if(e.key==='Escape')return;e.preventDefault();e.stopPropagation();if(['Shift','Control','Meta','Alt'].includes(e.key))return;input.value=e.key==='Backspace'?'':M.keyName(e);});
         $('#pref-profile').onchange=()=>{const profile=$('#pref-profile').value==='x64'?M.X64_KEYS:M.DEFAULT_KEYS;$$('.key-binding').forEach(input=>input.value=profile[input.dataset.binding]);};
         button(dlg.foot,'Save',async()=>{const shortcuts={},used=new Set();for(const input of $$('.key-binding')){const expanded=input.value.includes('Mod+')?[input.value.replace('Mod+','Meta+'),input.value.replace('Mod+','Ctrl+')]:[input.value];if(input.value && expanded.some(k=>used.has(k))){dlg.error('Two actions use '+input.value+'. Choose distinct shortcuts.');return;}if(input.value)expanded.forEach(k=>used.add(k));shortcuts[input.dataset.binding]=input.value;}await saveSettings({show_shortcuts:$('#pref-keybar').checked,font_size:+$('#pref-font').value,console_height:+$('#pref-console-height').value,shortcuts});u.closeModal();},'btn primary');
-        button(dlg.foot,'Reset layout',()=>saveSettings({left_percent:65,top_percent:60,console_height:180,font_size:13,columns:{}}));
+        button(dlg.foot,'Reset layout',()=>{clearTimeout(zoomTimer);applyZoom(100);return saveSettings({ui_zoom:100,left_percent:65,top_percent:60,console_height:180,font_size:13,columns:{}});});
       }
       async function openRecent() {
         const data=await call('preferences');if(!data)return;recent=data.recent;launches=data.launches;
@@ -381,18 +517,19 @@
           if(th.querySelector('.column-resize'))return;
           th.onclick=()=>{const body=table.querySelector('tbody');if(!body)return;const ascending=th.dataset.order!=='asc';th.dataset.order=ascending?'asc':'desc';const rows=Array.from(body.rows);rows.sort((a,b)=>{const av=a.cells[index]?.textContent||'',bv=b.cells[index]?.textContent||'';return av.localeCompare(bv,undefined,{numeric:true})*(ascending?1:-1);});rows.forEach(r=>body.appendChild(r));};
           const handle=document.createElement('span');handle.className='column-resize';th.appendChild(handle);handle.onclick=e=>e.stopPropagation();
-          handle.onmousedown=e=>{e.preventDefault();e.stopPropagation();const start=e.clientX,width=th.getBoundingClientRect().width;let next=width;const move=ev=>{next=Math.max(35,Math.min(1000,width+ev.clientX-start));th.style.width=next+'px';};const up=()=>{document.removeEventListener('mousemove',move);document.removeEventListener('mouseup',up);saveSettings({columns:{...(settings.columns||{}),[column]:next}});};document.addEventListener('mousemove',move);document.addEventListener('mouseup',up);};
+          handle.onmousedown=e=>{e.preventDefault();e.stopPropagation();const start=e.clientX,width=th.offsetWidth;let next=width;const move=ev=>{next=Math.max(35,Math.min(1000,width+(ev.clientX-start)*100/zoom));th.style.width=next+'px';};const up=()=>{document.removeEventListener('mousemove',move);document.removeEventListener('mouseup',up);saveSettings({columns:{...(settings.columns||{}),[column]:next}});};document.addEventListener('mousemove',move);document.addEventListener('mouseup',up);};
         }));
       }
       function filterTable(wrap,query) {wrap.querySelectorAll('tbody tr').forEach(row=>row.hidden=!row.textContent.toLowerCase().includes(query.toLowerCase()));}
       function handleKey(e) {
         const editable=e.target.matches('input,textarea,[contenteditable]');
+        if(e.key==='Escape' && shell.escape())return true;
         if(e.target.matches('button,select')&&['Enter',' '].includes(e.key))return false;
         if(view==='cpu' && !editable && e.target.closest('#disasm') && ['ArrowUp','ArrowDown'].includes(e.key)) {
           const rows=state.disasm||[],index=rows.findIndex(r=>r.addr===address()),next=rows[Math.max(0,Math.min(rows.length-1,index+(e.key==='ArrowDown'?1:-1)))];if(next){u.select(next.addr);$('#disasm .drow[data-addr="'+next.addr+'"]').scrollIntoView({block:'nearest'});}return true;
         }
         if(!editable && e.target.closest('#memory') && ['PageUp','PageDown'].includes(e.key)){followMemory(Math.max(0,(dumps[activeDump].addr||0)+(e.key==='PageDown'?512:-512)));return true;}
-        if(!editable && e.target.closest('#memory') && selection && ['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key)){const delta={ArrowLeft:-1,ArrowRight:1,ArrowUp:-(state.memory_width||16),ArrowDown:(state.memory_width||16)}[e.key];chooseByte((e.shiftKey?selection.addr+selection.size-1:selection.addr)+delta,e.shiftKey);return true;}
+        if(!editable && !e.altKey && e.target.closest('#memory') && selection && ['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key)){const delta={ArrowLeft:-1,ArrowRight:1,ArrowUp:-(state.memory_width||16),ArrowDown:(state.memory_width||16)}[e.key];chooseByte((e.shiftKey?selection.addr+selection.size-1:selection.addr)+delta,e.shiftKey);return true;}
         if(!editable && e.target.closest('#memory') && /^[\da-f]$/i.test(e.key) && !e.metaKey && !e.ctrlKey && selection && selection.size===1){const cell=$('#memory .byte-cell[data-byte="'+selection.addr+'"]');if(cell)inlineByte(cell,e.key);return true;}
         for(const [name,binding] of Object.entries(keys()))if(M.matches(e,binding)){
           if(editable && !/^F\d+$/.test(e.key) && !['actions','pause','console'].includes(name))return false;
@@ -405,8 +542,7 @@
         const graphLimit=document.createElement('select');graphLimit.id='graph-limit';graphLimit.setAttribute('aria-label','Graph instruction budget');graphLimit.innerHTML='<option value="1024">1,024 instructions</option><option value="4096">4,096 instructions</option><option value="16384">16,384 instructions</option>';$('#graph-refresh').after(graphLimit);graphLimit.onchange=()=>loadGraph();
         button($('#graph-refresh').parentElement,'Next graph range',()=>loadGraph(true),'mini').id='graph-more';
         $('#console-toggle').onclick=()=>setConsole(!settings.console_open);
-        document.addEventListener('click', e => {if(!e.target.closest('#navigator')) $('#navigator').open=false;});
-        $('#navigator').onkeydown=e=>{if(e.key==='Escape'){e.preventDefault();$('#navigator').open=false;$('#navigator summary').focus();}};
+        shell.wire();
         $('#bp-hardware').onchange=()=>u.cmd('defense',{key:'hw_bps',enabled:$('#bp-hardware').checked});
         $('#actions-button').onclick=openActions;$('#recent-button').onclick=openRecent;$('#settings-button').onclick=openSettings;
         $('#dump-format').onchange=()=>{selection=null;anchor=null;const formats=(settings.dump_formats||['hex','hex','hex','hex']).slice();formats[activeDump]=$('#dump-format').value;saveSettings({dump_formats:formats});renderDump();};
@@ -423,15 +559,45 @@
         $('#graph-refresh').onclick=loadGraph;$('#graph-overview').onclick=()=>{overview=!overview;renderGraph();};$('#graph-zoom').oninput=()=>$('#graph-canvas').style.transform='scale('+$('#graph-zoom').value/100+')';
         $$('.workspace-split').forEach(split=>split.onmousedown=e=>{e.preventDefault();const box=$('#cpu-workspace').getBoundingClientRect(),top=split.dataset.drag==='top';let value;const move=event=>{value=Math.max(30,Math.min(80,100*(top?event.clientY-box.top:event.clientX-box.left)/(top?box.height:box.width)));document.documentElement.style.setProperty(top?'--cpu-top':'--cpu-left',value+'%');};const up=()=>{document.removeEventListener('mousemove',move);document.removeEventListener('mouseup',up);if(value!=null)saveSettings({[top?'top_percent':'left_percent']:value});};document.addEventListener('mousemove',move);document.addEventListener('mouseup',up);});
       }
-      function dumpHistory(direction){const m=dumps[activeDump],next=m.index+direction;if(next<0||next>=m.history.length)return;m.index=next;m.addr=m.history[next];lastFollow=m.addr;u.cmd('follow_mem',{addr:m.addr});refreshDump();}
+      function dumpHistory(direction){const m=dumps[activeDump],next=m.index+direction;if(next<0||next>=m.history.length)return;showView('cpu','jump');m.index=next;m.addr=m.history[next];lastFollow=m.addr;u.cmd('follow_mem',{addr:m.addr});refreshDump();}
       function onState(next) {
-        const changed=!state||state.process_id!==next.process_id;state=next;
+        const changed=!state||state.run_id!==next.run_id;state=next;
+        shell.update(next);
+        const restoringItem=restoring && restoring.token===next.restore_token ? restoring.item : null;
+        if(changed){
+          restoring=null;
+          symbols=[];references=[];symbolQuery=referenceQuery='';symbolNext=referenceNext=0;selectedOperand=null;
+          $('#reference-address').value='';
+          for(const id of ['symbol-table','reference-table','graph-canvas','regions-table','wp-table']) $('#'+id).replaceChildren();
+          for(const id of ['reference-coverage','symbol-count','graph-title','graph-coverage']) $('#'+id).textContent='';
+        }
+        if(!paused()){
+          ++infoRequest;
+          $('#instruction-info').classList.add('hidden');
+        }
+        if(changed && view==='runs') investigation.refresh();
         if(changed){dumps.forEach(m=>{m.addr=null;m.data=null;m.history=[];m.index=-1;m.request++;m.scroll=0;});selection=null;anchor=null;lastFollow=null;infoRequest++;symbolRequest++;graph=null;comparisonId=null;comparisonRequest++;$('#dump-comparison').classList.add('hidden');}
+        if(restoringItem && !changed) {
+          restoring=null;
+          activeDump=restoringItem.dump;
+          selection=restoringItem.selection;
+          anchor=restoringItem.anchor;
+          dumps[activeDump].scroll=restoringItem.memoryScroll;
+          lastFollow=restoringItem.memory;
+          if(lastFollow!=null)M.historyPush(dumps[activeDump],lastFollow);
+          $$('#mem-tabs .tab').forEach((t,i)=>t.classList.toggle('active',i===activeDump));
+          $('#dump-format').value=(settings.dump_formats||[])[activeDump]||'hex';
+          u.select(restoringItem.selected);
+          shell.restoreScroll(restoringItem);
+        }
         if(next.memory && next.memory.follow!==lastFollow){lastFollow=next.memory.follow;M.historyPush(dumps[activeDump],lastFollow);}
         if(paused()) {
+          ++infoRequest;
+          if(changed && view==='symbols')loadSymbols(false);
+          if(changed && view==='regions')u.refreshRegions();
           if(dumps[activeDump].addr==null)M.historyPush(dumps[activeDump],state.pc);
           refreshDump();refreshStack();populateModules();
-          if(address()===state.pc)renderInfo(state.instruction_info);else selected(address());
+          if(address()===state.pc && !state.disasm_center)renderInfo(state.instruction_info);else selected(address());
           renderBreakpoints();if(view==='graph')loadGraph();
           if(comparisonId){if((state.memory_analysis.snapshots||[]).some(s=>s.id===comparisonId))compare(null,false);else{comparisonId=null;$('#dump-comparison').classList.add('hidden');}}
         }
@@ -441,12 +607,12 @@
         renderHistory();decorateTables();
         advanced.onState(next);
       }
-      async function mount(){advanced.mount();wire();applySettings();const data=await call('preferences');if(data){settings=data.settings;recent=data.recent;launches=data.launches;applySettings();}showView('cpu');if(u.state())onState(u.state());}
-      return {copySelection,mount,onState,showView,selectDump,followMemory,selected,operand,followOperand,handleKey,openActions,openSettings,openRecent,editBreakpoint,editWatchpoint,editSelection,compare,toast,
+      async function mount(){advanced.mount();wire();applySettings();const data=await call('preferences');if(data){shell.layout(data.appearance);settings=data.settings;recent=data.recent;launches=data.launches;if(!zoomTimer)applyZoom(settings.ui_zoom||100);applySettings();}showView(view,'restore');if(u.state())onState(u.state());}
+      return {zoomBy,scale:()=>zoom/100,investigation,copySelection,mount,onState,showView,selectDump,followMemory,selected,operand,followOperand,handleKey,openActions,openSettings,openRecent,editBreakpoint,editWatchpoint,editSelection,compare,toast,
         editRegisterValue:(name,value)=>call('edit_register',{name,value}),references:openReferences,editMemoryAt:(addr,kind)=>{if(!selection||addr<selection.addr||addr>=selection.addr+selection.size)chooseByte(addr);return editSelection(kind==='ascii'?'ascii':'hex');},
         pinChanged:pins=>saveSettings({pinned_registers:pins}),
         saveLaunch:async item=>{const name=await u.promptDialog({title:'Save launch profile',value:item.path.split('/').pop()});if(name && await call('save_launch',{...item,name})){u.openLaunch(item.path,item);toast('Launch profile saved.');}},
-        running:()=>{if(state)state={...state,process_state:'running'};advanced.running();['#dump-edit','#snapshot-memory','#undo-edit','#compare-memory','#bp-hardware'].forEach(id=>$(id).disabled=true);$('#dump-selection').textContent='Last captured bytes — target running';infoRequest++;stackRequest++;comparisonRequest++;dumps.forEach(d=>d.request++);},
+        running:()=>{if(state)state={...state,process_state:'running'};shell.running();advanced.running();['#dump-edit','#snapshot-memory','#undo-edit','#compare-memory','#bp-hardware'].forEach(id=>$(id).disabled=true);$('#dump-selection').textContent='Last captured bytes — target running';infoRequest++;stackRequest++;comparisonRequest++;dumps.forEach(d=>d.request++);},
         shortcut:name=>(keys()[name]||'').replace('Mod+','⌘')};
     }
   };

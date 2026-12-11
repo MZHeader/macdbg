@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import errno
 import struct
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
 
 import lldb
 
-from .network_capture import NetworkCapture, FOUNDATION_PATTERN, RESUME_PATTERN, RUSTLS_WRITE_PATTERN, TLS_CLOSES, TLS_WRITES
+from .network_capture import NetworkCapture, FOUNDATION_PATTERN, RESUME_PATTERN, RUSTLS_WRITE_PATTERN, RUSTLS_READ_PATTERN, RUSTLS_BORROW_PATTERN, TLS_CLOSES, TLS_WRITES
 from .http_capture import body_record, CAPTURE_LIMIT
 from .return_hooks import ReturnHooks
 
@@ -447,12 +448,18 @@ REGEX_SIGS: List[Tuple[str, str, Callable]] = [
     (FOUNDATION_PATTERN, NET, _f_task_resume),
     (RESUME_PATTERN, NET, _f_task_resume),
 ]
+REGEX_HOOKS = {'rustls.Writer': (RUSTLS_WRITE_PATTERN, NET, _f_rustls_write),
+               'rustls.Reader': (RUSTLS_READ_PATTERN, NET, _f_tls_read),
+               'rustls.Reader.borrow': (RUSTLS_BORROW_PATTERN, NET, _f_tls_read),
+               'NSURLSession.requests': (FOUNDATION_PATTERN, NET, _f_task_resume),
+               'NSURLSession.resume': (RESUME_PATTERN, NET, _f_task_resume)}
 
 
 SIGS: Dict[str, Tuple[str, Callable]] = {
     'SSL_read': (NET, _f_tls_read),
     'SSL_read_ex': (NET, _f_tls_read),
     'SSLRead': (NET, _f_tls_read),
+    'crypto/tls.(*Conn).Read': (NET, _f_tls_read),
     **{name: (NET, _f_tls_close) for name in TLS_CLOSES},
     "open":               (FILE, _f_open),
     "open$NOCANCEL":      (FILE, _f_open),
@@ -543,8 +550,9 @@ SIGS: Dict[str, Tuple[str, Callable]] = {
 
 class Tracer:
     PRESETS = {'file': ['open', 'read', 'write'],
-               'network': ['connect', 'send', 'recv'],
-               'tls': ['SSL_read', 'SSL_write'],
+               'network': [name for name, (category, _fmt) in SIGS.items() if category == NET] +
+                          ['read', 'write', 'writev', 'close', 'dup', 'dup2'] + list(REGEX_HOOKS),
+               'tls': sorted(TLS_WRITES | {'SSL_read', 'SSL_read_ex', 'SSLRead', 'crypto/tls.(*Conn).Read'}) + list(REGEX_HOOKS),
                'process': ['system', 'execve', 'posix_spawn']}
     RETURN_APIS = {'open', 'openat', 'close', 'read', 'pread', 'write', 'pwrite',
                   'connect', 'send', 'recv', 'sendto', 'recvfrom', 'socket',
@@ -565,8 +573,11 @@ class Tracer:
         self.hooks = None
         self.capture_returns = False
         self.returns = None
+        self.recovered = {}
+        self.bindings = []
+        self._binding_bps = {}
 
-    def configure(self, *, hooks=None, preset=None, hardware=False, returns=False):
+    def configure(self, *, hooks=None, preset=None, hardware=False, returns=False, bindings=None):
         if self.enabled:
             raise ValueError('disable tracing before changing capture settings')
         if preset is not None:
@@ -574,12 +585,15 @@ class Tracer:
                 raise ValueError('unknown trace preset')
             hooks = self.PRESETS.get(preset)
         if hooks is not None:
-            if not isinstance(hooks, list) or not hooks or any(h not in SIGS for h in hooks):
+            if not isinstance(hooks, list) or not hooks or any(h not in SIGS and h not in REGEX_HOOKS for h in hooks):
                 raise ValueError('select one or more known API names')
             hooks = list(dict.fromkeys(hooks))
         self.hooks = hooks
         self.hardware = bool(hardware)
         self.capture_returns = bool(returns)
+        if bindings is not None:
+            from .trace_bindings import validate_bindings
+            self.bindings = validate_bindings(self.debugger, bindings)
 
     def configuration(self):
         from .breakpoints import hardware_breakpoint_capacity, hardware_usage
@@ -590,7 +604,9 @@ class Tracer:
         except RuntimeError as error:
             budget = {'error': str(error)}
         return {'hooks': self.hooks, 'hardware': self.hardware, 'returns': self.capture_returns,
-                'presets': self.PRESETS, 'available': sorted(SIGS), 'hardware_budget': budget,
+                'presets': self.PRESETS, 'available': sorted(set(SIGS) | set(REGEX_HOOKS)), 'hardware_budget': budget,
+                'recovered_go_functions': {name: hex(addr) for name, addr in self.recovered.items()},
+                'bindings': self.bindings,
                 'active_hooks': [{'name': name, 'locations': self.debugger.target.FindBreakpointByID(bid).GetNumLocations()}
                                  for bid, name in self._bp_to_name.items()] if self.debugger else [],
                 'coverage': 'API-entry observations, not proof of successful I/O. Missing caller stacks are retained. '
@@ -646,26 +662,58 @@ class Tracer:
             raise RuntimeError('return capture requires a debugger session')
         if self.debugger and self.returns is None:
             self.returns = ReturnHooks(self.debugger)
+        if any(b['process_id'] != self.debugger.process.GetUniqueID() for b in self.bindings):
+            raise ValueError('Rebind function addresses after restart or target change')
         resolved_now = 0
+        from .runtime_symbols import go_functions
+        self.recovered = go_functions(target, set(SIGS))
         for name in (self.hooks if self.hooks is not None else SIGS):
+            if name in REGEX_HOOKS:
+                continue
             bp = self._create_breakpoint(target, ci, name)
+            if bp.GetNumLocations() == 0 and name in self.recovered:
+                target.BreakpointDelete(bp.GetID())
+                bp = (self.debugger.create_hardware_breakpoint_by_address(self.recovered[name]) if self.hardware
+                      else target.BreakpointCreateByAddress(self.recovered[name]))
+                if self.hardware:
+                    self._hardware_bp_ids.add(bp.GetID())
             if not bp.IsValid():
                 continue
             self._bp_ids.append(bp.GetID())
             self._bp_to_name[bp.GetID()] = name
             if bp.GetNumLocations() > 0:
                 resolved_now += 1
-        for pattern, cat, fmt in (REGEX_SIGS if self.hooks is None else []):
+        for alias, (pattern, cat, fmt) in REGEX_HOOKS.items():
+            if self.hooks is not None and alias not in self.hooks:
+                continue
             rbp = self._create_breakpoint(target, ci, pattern, regex=True)
             if not rbp.IsValid():
                 continue
             self._bp_ids.append(rbp.GetID())
-            self._bp_to_name[rbp.GetID()] = pattern
+            self._bp_to_name[rbp.GetID()] = alias
             self._regex_bps[rbp.GetID()] = (cat, fmt)
             if rbp.GetNumLocations() > 0:
                 resolved_now += 1
         self.enabled = True
+        for binding in self.bindings:
+            bp = (self.debugger.create_hardware_breakpoint_by_address(binding['address']) if self.hardware
+                  else target.BreakpointCreateByAddress(binding['address']))
+            self._bp_ids.append(bp.GetID())
+            self._bp_to_name[bp.GetID()] = 'binding:' + binding['name']
+            self._binding_bps[bp.GetID()] = dict(binding, hits=0)
+            if self.hardware: self._hardware_bp_ids.add(bp.GetID())
+            resolved_now += bp.GetNumLocations() > 0
         return (len(self._bp_ids), resolved_now)
+
+    def retire_bindings(self):
+        for bid in list(self._binding_bps):
+            self.debugger.delete_breakpoint(bid)
+            self._hardware_bp_ids.discard(bid)
+            self._bp_to_name.pop(bid, None)
+            self._bp_ids.remove(bid)
+        self._binding_bps.clear()
+        self.bindings = []
+        self.network.reset()
 
     def disable(self, target: lldb.SBTarget) -> None:
         if self.returns:
@@ -683,6 +731,7 @@ class Tracer:
         self._bp_ids.clear()
         self._bp_to_name.clear()
         self._regex_bps.clear()
+        self._binding_bps.clear()
         self.enabled = False
 
     def is_trace_bp(self, bp_id: int) -> bool:
@@ -697,22 +746,60 @@ class Tracer:
         hits = []
         for observation in self.returns.consume(thread):
             entry = observation['payload']
+            if entry.get('binding'):
+                binding = entry['binding']
+                frame = thread.GetFrameAtIndex(0)
+                size = _reg(frame, binding['result_register'])
+                success = (not binding.get('success_register') or
+                           _reg(frame, binding['success_register']) == binding['success_value'])
+                details = {**entry['details'], 'phase': 'return', 'invocation': observation['invocation'],
+                           'return_value': size, 'direction': 'inbound', 'binding': binding['name']}
+                if binding['kind'] == 'borrow':
+                    result = self.debugger.read_memory(entry['result_buffer'], 16)
+                    pointer, size = struct.unpack('<QQ', result) if len(result) == 16 else (0, 0)
+                    success = bool(pointer)
+                    entry.update(buffer=pointer, capacity=size)
+                    details.update(return_value=size if success else None, observation='borrowed plaintext; consumption not implied')
+                if success and size <= entry['capacity']:
+                    data = self.debugger.read_memory(entry['buffer'], min(size, CAPTURE_LIMIT))
+                    details['payload'] = body_record(data, size, status='unreadable' if len(data) < min(size, CAPTURE_LIMIT) else None)
+                else:
+                    details['capture_error'] = 'Return is an error or exceeds the submitted buffer capacity'
+                hits.append(TraceHit(NET, binding['name'] + ' return', details))
+                continue
             name, args = entry['name'], entry['args']
             raw = _reg(thread.GetFrameAtIndex(0), 'x0')
             width = 64 if name in {'read','pread','write','pwrite','recv','send','recvfrom','sendto'} else 32
             value = raw & ((1 << width) - 1)
             if value & (1 << (width - 1)):
                 value -= 1 << width
+            self.network.lifecycle(process.GetProcessID(), name, args, value)
+            if entry.get('metadata_only'):
+                continue
             details = {**entry['details'], 'phase':'return', 'invocation':observation['invocation'],
                        'return_value':value, 'return_register':hex(raw)}
             if value == -1 and not name.startswith('SSL'):
                 details['errno'] = self.debugger.analysis_cloak._read_errno(thread, lldb)
+                if details['errno'] in errno.errorcode:
+                    details['errno_name'] = errno.errorcode[details['errno']]
             size = max(0, value)
+            if name == 'rustls.Reader':
+                size = _reg(thread.GetFrameAtIndex(0), 'x1') if raw == 0 else 0
+                details['return_value'] = size if raw == 0 else None
+                details['rust_result_tag'] = raw
+            if name == 'rustls.Reader.borrow':
+                result = self.debugger.read_memory(entry['result_buffer'], 16)
+                pointer, size = struct.unpack('<QQ', result) if len(result) == 16 else (0, 0)
+                if pointer and size:
+                    data = self.debugger.read_memory(pointer, min(size, CAPTURE_LIMIT))
+                    details.update(payload=body_record(data, size, status='unreadable' if len(data) < min(size, CAPTURE_LIMIT) else None),
+                                   capture_source=name + ' return', observation='borrowed plaintext; consumption not implied')
+                details['return_value'] = size if pointer else None
             if name in {'SSL_read_ex','SSLRead'}:
                 success = value == (1 if name == 'SSL_read_ex' else 0)
                 data = self.debugger.read_memory(args[3], 8) if success else b''
                 size = int.from_bytes(data, 'little') if len(data) == 8 else 0
-            if name in {'read','pread','recv','recvfrom','SSL_read','SSL_read_ex','SSLRead'} and size:
+            if name in {'read','pread','recv','recvfrom','SSL_read','SSL_read_ex','SSLRead','crypto/tls.(*Conn).Read','rustls.Reader'} and size:
                 length = min(size, args[2], CAPTURE_LIMIT)
                 data = self.debugger.read_memory(args[1], length)
                 details['payload'] = body_record(data, size, '', status='unreadable' if len(data) < length else None)
@@ -738,6 +825,10 @@ class Tracer:
     ) -> Optional[TraceHit]:
         if not frame or not frame.IsValid():
             return None
+        if bp_id in self._binding_bps:
+            if self._binding_bps[bp_id]['process_id'] != process.GetUniqueID():
+                raise RuntimeError('Stale trace binding. Rebind for this process.')
+            return self._binding_hit(frame, process, self._binding_bps[bp_id])
         if self.skip_fd >= 0:
             fname = (frame.GetFunctionName() or "").lstrip("_")
             if fname.split("$", 1)[0] in _FD_CALLS and _reg(frame, "x0") == self.skip_fd:
@@ -745,6 +836,10 @@ class Tracer:
         if bp_id is not None and bp_id in self._regex_bps:
             cat, fmt = self._regex_bps[bp_id]
             return self._format_hit(cat, fmt, frame, process, user_only)
+        if bp_id in self._bp_to_name and self._bp_to_name[bp_id] in SIGS:
+            name = self._bp_to_name[bp_id]
+            cat, fmt = SIGS[name]
+            return self._format_hit(cat, fmt, frame, process, user_only, name)
         name = frame.GetFunctionName() or ""
         for candidate in (name, name.lstrip("_")):
             if candidate in SIGS:
@@ -752,8 +847,43 @@ class Tracer:
                 return self._format_hit(cat, fmt, frame, process, user_only)
         return None
 
-    def _format_hit(self, category, formatter, frame, process, user_only):
-        name = frame.GetFunctionName() or ""
+    def _binding_hit(self, frame, process, binding):
+        if binding.get('host_register'):
+            length = _reg(frame, binding['host_length_register']) if binding.get('host_length_register') else None
+            host = (self.debugger.read_memory(_reg(frame, binding['host_register']), min(length, 254)).decode('ascii', 'replace')
+                    if length is not None else _read_cstr(process, _reg(frame, binding['host_register']), 254))
+            if host != binding['host']:
+                return None
+        hit = _hit(NET, binding['name'], frame, process)
+        hit.details['binding'] = binding['name']
+        if binding['kind'] == 'return_override':
+            if binding['hits'] >= binding['max_hits']:
+                hit.details['override'] = 'hit limit reached; original function executes'
+                return hit
+            binding['hits'] += 1
+            before = {name: hex(_reg(frame, name)) for name in binding['registers']}
+            for name, value in binding['registers'].items():
+                ok, error = self.debugger.write_register(name, value)
+                if not ok: raise RuntimeError(error)
+            ok, error = self.debugger.write_register('pc', _reg(frame, 'lr'))
+            if not ok: raise RuntimeError(error)
+            hit.details.update(override='function skipped', original_registers=before, replacement_registers=binding['registers'])
+            self.debugger.record_event('DEFENSE', 'Applied analyst return override', defense='trace_binding',
+                                      address=hex(binding['address']), **hit.details)
+        elif binding['kind'] == 'write':
+            size = _reg(frame, binding['length_register'])
+            data = self.debugger.read_memory(_reg(frame, binding['buffer_register']), min(size, CAPTURE_LIMIT))
+            hit.details.update(direction='outbound', payload=body_record(data, size, status='unreadable' if len(data) < min(size, CAPTURE_LIMIT) else None))
+            key = 'pid:{}:binding:{}:{}'.format(process.GetProcessID(), binding['name'], frame.GetThread().GetThreadID())
+            hit.details['http_requests'] = self.network.http.feed(key, data, total_length=size)
+        else:
+            hit.details['invocation'] = self.returns.arm(frame, {'binding': binding, 'details': dict(hit.details),
+                'buffer': _reg(frame, binding['buffer_register']), 'capacity': _reg(frame, binding['length_register']),
+                'result_buffer': _reg(frame, binding.get('result_buffer_register', 'x8'))}, go=binding['go'])
+        return hit
+
+    def _format_hit(self, category, formatter, frame, process, user_only, name=None):
+        name = name or frame.GetFunctionName() or ""
         try:
             details = self.network.observe(frame, process, name)
         except Exception as error:
@@ -775,9 +905,28 @@ class Tracer:
                 request.get("method", "HTTP"), request.get("url", "")[:200],
                 name, request["body"]["captured_bytes"], request["body"]["status"])
         hit = _hit(category, call, frame, process)
+        hit.details['symbol'] = name
         hit.details.update(details)
+        original = getattr(getattr(self.debugger, 'offline_network', None), 'trace_input', None)
+        if original and original['stop_id'] == process.GetStopID():
+            hit.call = original['call']
+            hit.details.update({key: value for key, value in original.items() if key not in ('stop_id', 'call')})
         api = name.lstrip('_').split('$', 1)[0]
-        if self.capture_returns and api in self.RETURN_APIS:
+        # Compare semantic destinations across runs, independent of fd allocation
+        # and transient buffer pointers. The raw call remains in the evidence.
+        if api in ('connect', 'bind') and ', ' in hit.call:
+            hit.details['subject'] = api + '(' + hit.call.split(', ', 1)[1]
+        elif api in ('read','write','pread','pwrite','recv','send','fstat','close','writev'):
+            hit.details['subject'] = api
+        elif api == 'sendto' and ', to=' in hit.call:
+            hit.details['subject'] = 'sendto(' + hit.call.rsplit(', to=', 1)[1]
+        import re
+        if re.search(RUSTLS_READ_PATTERN, api):
+            api = 'rustls.Reader'
+        elif re.search(RUSTLS_BORROW_PATTERN, api):
+            api = 'rustls.Reader.borrow'
+        lifecycle = api in {'dup', 'dup2', 'accept'}
+        if lifecycle or (self.capture_returns and api in self.RETURN_APIS | {'crypto/tls.(*Conn).Read', 'rustls.Reader', 'rustls.Reader.borrow'}):
             try:
                 # Link the return by invocation, without exporting the same
                 # outbound request/body twice as if two requests were made.
@@ -786,7 +935,9 @@ class Tracer:
                 returned['entry_call'] = call
                 hit.details['invocation'] = self.returns.arm(frame, {
                     'name': api, 'args': [_reg(frame, 'x'+str(i)) for i in range(8)],
-                    'category':category, 'details':returned})
+                    'category':category, 'details':returned, 'metadata_only': not self.capture_returns,
+                    'result_buffer': _reg(frame, 'x8')},
+                    go=api.startswith('crypto/'))
                 hit.details['return_status'] = 'pending'
             except RuntimeError as error:
                 hit.details['return_status'] = 'unavailable'

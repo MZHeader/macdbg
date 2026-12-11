@@ -87,6 +87,23 @@ class BinaryState:
     timing_rules: List[dict] = field(default_factory=list)
     identity_profile: dict = field(default_factory=dict)
 
+    attached: bool = False
+    annotations: dict = field(default_factory=dict)
+    saved_patches: List[Patch] = field(default_factory=list)
+
+    @property
+    def breakpoint_key(self):
+        return 'attach_breakpoints' if self.attached else 'breakpoints'
+
+    def note_count(self, kind):
+        legacy = self.comments if kind == 'comment' else self.bookmarks
+        return len(legacy) + sum(row['kind'] == kind for row in self.annotations.values())
+
+    def retire_patches(self):
+        if self.patches:
+            self.saved_patches = self.patches
+            self.patches = []
+
     _baseline: dict = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
@@ -107,9 +124,10 @@ class BinaryState:
             "binary_path": self.binary_path,
             "timing_rules": self.timing_rules,
             "identity_profile": self.identity_profile,
+            "annotations": self.annotations,
             "comments": {"{:#x}".format(k): v for k, v in self.comments.items()},
             "bookmarks": {"{:#x}".format(k): v for k, v in self.bookmarks.items()},
-            "breakpoints": [
+            self.breakpoint_key: [
                 {
                     "addr": "{:#x}".format(bp.addr),
                     "symbol": bp.symbol,
@@ -125,7 +143,7 @@ class BinaryState:
                 {"addr": "{:#x}".format(p.addr),
                  "orig": p.orig.hex(),
                  "new": p.new.hex()}
-                for p in self.patches
+                for p in self.saved_patches
             ],
             "watches": [
                 {"slot": w.slot,
@@ -153,7 +171,7 @@ class BinaryState:
                 baseline = self._baseline.copy()
                 updates = local.copy()
                 try:
-                    for name in ("comments", "bookmarks"):
+                    for name in ("comments", "bookmarks", "annotations"):
                         current[name] = _merge_changes(baseline.pop(name) or {}, updates.pop(name), current[name] or {})
                     merged = _merge_changes(baseline, updates, current)
                 except StateConflict as conflict:
@@ -215,9 +233,9 @@ def _migrate_legacy(state: "BinaryState") -> None:
             pass
 
 
-def load_for(binary_path: str) -> BinaryState:
+def load_for(binary_path: str, *, attached=False) -> BinaryState:
     sha = sha256_of(binary_path)
-    state = BinaryState(sha256=sha, binary_path=binary_path)
+    state = BinaryState(sha256=sha, binary_path=binary_path, attached=attached)
     _migrate_legacy(state)
     path = state.file_path()
     if not os.path.exists(path):
@@ -227,6 +245,9 @@ def load_for(binary_path: str) -> BinaryState:
             d = json.load(f)
     except (OSError, json.JSONDecodeError):
         return state
+    if d.get("sha256", sha) != sha:
+        raise ValueError('Stored sample identity mismatch')
+    state.annotations = d.get("annotations") or {}
     state.timing_rules = d.get("timing_rules", [])
     state.identity_profile = d.get('identity_profile', {})
     for k, v in (d.get("comments") or {}).items():
@@ -239,7 +260,7 @@ def load_for(binary_path: str) -> BinaryState:
             state.bookmarks[int(k, 16)] = v
         except ValueError:
             continue
-    for bp in d.get("breakpoints") or []:
+    for bp in d.get(state.breakpoint_key) or []:
         try:
             state.breakpoints.append(StoredBP(
                 addr=int(bp["addr"], 16),
@@ -254,7 +275,7 @@ def load_for(binary_path: str) -> BinaryState:
             continue
     for p in d.get("patches") or []:
         try:
-            state.patches.append(Patch(
+            state.saved_patches.append(Patch(
                 addr=int(p["addr"], 16),
                 orig=bytes.fromhex(p.get("orig", "")),
                 new=bytes.fromhex(p.get("new", "")),

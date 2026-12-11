@@ -1,4 +1,5 @@
 :root {
+  --ui-scale: 1;
   color-scheme: dark;
   --bg: #111923;
   --bg-panel: #18222f;
@@ -53,6 +54,7 @@
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
 body {
+  zoom: var(--ui-scale);
   background: var(--bg);
   color: var(--text);
   font: 13px/1.35 -apple-system, "SF Pro Text", system-ui, sans-serif;
@@ -88,7 +90,7 @@ body.resizing, body.resizing * { -webkit-user-select: none !important; user-sele
 #app {
   display: flex;
   flex-direction: column;
-  height: 100vh;
+  height: calc(100vh / var(--ui-scale));
 }
 
 /* ---- scrollbars ---- */
@@ -428,6 +430,7 @@ td.tcat-FILE { color: var(--cat-file); } td.tcat-NET { color: var(--cat-net); } 
 
 /* ---- context menu ---- */
 .ctxmenu {
+  max-height: calc(100vh / var(--ui-scale) - 12px); overflow: auto;
   position: fixed; z-index: 1000; min-width: 220px; max-width: 460px;
   background: var(--bg-elev); border: 1px solid var(--accent); border-radius: 8px;
   padding: 4px; box-shadow: 0 12px 40px rgba(0,0,0,.6);
@@ -452,16 +455,16 @@ td.tcat-FILE { color: var(--cat-file); } td.tcat-NET { color: var(--cat-net); } 
 }
 .modal {
   background: var(--bg-panel); border: 1px solid var(--border); border-radius: 8px;
-  min-width: 420px; max-width: 82vw; max-height: 82vh; display: flex; flex-direction: column;
+  min-width: min(420px, 95%); max-width: 82%; max-height: 82%; display: flex; flex-direction: column;
   box-shadow: 0 20px 70px rgba(0,0,0,.6); overflow: hidden;
 }
 .modal .m-head { padding: 11px 15px; border-bottom: 1px solid var(--border); font-weight: 700; background: var(--bg-head); }
 .modal .m-head .m-sub { color: var(--text-dim); font-weight: 400; font-size: 12px; margin-left: 8px; }
 .modal .m-body { padding: 15px; overflow: auto; }
-.modal.modal-script { width: 960px; max-width: 94vw; }
+.modal.modal-script { width: 960px; max-width: 94%; }
 .modal-script .script-content { font-size: 12px; line-height: 1.5; tab-size: 4; }
 .modal-script .m-hint { white-space: pre-wrap; overflow-wrap: anywhere; }
-.modal.modal-trace { width: 1000px; min-width: 0; max-width: 94vw; max-height: 90vh; }
+.modal.modal-trace { width: 1000px; min-width: 0; max-width: 94%; max-height: 90%; }
 .modal-trace .m-body { min-height: 0; }
 .modal-trace .m-hint, .trace-content, .trace-section summary { overflow-wrap: anywhere; white-space: pre-wrap; }
 .trace-section { margin: 12px 0; padding: 9px 11px; border: 1px solid var(--border); border-radius: 5px; }
@@ -482,7 +485,7 @@ table.trace-fields td { white-space: pre-wrap; overflow-wrap: anywhere; vertical
   font-family: "SF Mono", Menlo, monospace; font-size: 13px;
 }
 .modal input.m-input:focus, .modal textarea.m-input:focus, .modal select.m-input:focus { border-color: var(--primary); }
-.modal.modal-launch { width: 660px; max-width: 92vw; }
+.modal.modal-launch { width: 660px; max-width: 92%; }
 .modal-launch label { display: block; margin: 12px 0; }
 .modal-launch .m-input { display: block; margin-top: 5px; }
 .modal-launch p { overflow-wrap: anywhere; }

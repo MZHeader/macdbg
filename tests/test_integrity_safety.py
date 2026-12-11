@@ -184,6 +184,7 @@ class IntegritySafetyTests(unittest.TestCase):
             from macdbg.core import tracer as tracer_module
         target = Target([])
         target.IsValid = lambda: True
+        target.GetModuleAtIndex = lambda _: types.SimpleNamespace(IsValid=lambda: False)
         target.GetExecutable = lambda: types.SimpleNamespace(GetFilename=lambda: "fixture")
         bp1 = Breakpoint(1, [Location(0x1000)], hardware=True)
         bp2 = Breakpoint(2, [Location(0x1020)], hardware=True)
