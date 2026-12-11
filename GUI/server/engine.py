@@ -69,7 +69,6 @@ class Engine:
         self._register_baseline = {}
         self._annot_cache: Dict[str, str] = {}
         self._mem_follow: Optional[int] = None
-        self._mem_follow_len = 1
         self._disasm_follow: Optional[int] = None
         self._trace_count = 0
         self._trace_lock = threading.Lock()
@@ -101,8 +100,6 @@ class Engine:
         self._console_lock = threading.Lock()
         self._console_sequence = 0
         self._memory_width = 16
-        self._nav_history = []
-        self._nav_index = -1
         self._defense_failures = {}
         self._active_defense_key = None
         self.workspace = Workspace(self.dbg, self._hidden_bp_ids)
@@ -440,31 +437,15 @@ class Engine:
         if not self._register_baseline:
             self._register_baseline = self._prev_regs
 
-        if sp:
-            base, data = self._centered_read(sp, 8)
-            state["stack"] = snapshot.hex_json(base, data, width=self._memory_width, focus_addr=sp)
-        else:
-            state["stack"] = None
-
+        # The visible memory and stack panes fetch their own ranges through
+        # Workspace.dump. Never read hidden tabs while building a stop event.
         follow = self._mem_follow if self._mem_follow is not None else pc
-        if follow:
-            base, data = self._centered_read(follow, 32)
-            flen = self._mem_follow_len if self._mem_follow is not None else 1
-            mem = snapshot.hex_json(base, data, width=self._memory_width, focus_addr=follow, focus_len=flen)
-            mem["follow"] = follow
-            if self._search_hits and follow in self._search_hits:
-                mem["search"] = "hit {}/{}".format(
-                    self._search_hits.index(follow) + 1, len(self._search_hits))
-            state["memory"] = mem
-        else:
-            state["memory"] = None
-
-        state["watches"] = self._watches_json()
-        state["breakpoints"] = [
-            [bid, "{:#x}".format(addr), sym or "", n or "", cond or "",
-             bool(en)]
-            for bid, addr, sym, n, en, cond in dbg.breakpoints(
-                exclude_ids=self._hidden_bp_ids())]
+        state["memory"] = {"follow": follow, "width": self._memory_width} if follow else None
+        if follow and follow in self._search_hits:
+            state["memory"]["search"] = "hit {}/{}".format(
+                self._search_hits.index(follow) + 1, len(self._search_hits))
+        state["saved_watches"] = ([{"slot":w.slot, "addr":w.addr} for w in dbg.state.watches]
+                                  if dbg.state and not dbg._attached else [])
         state["threads"] = [
             [str(tid), idx, name, "{:#x}".format(tpc), fn or ""]
             for tid, idx, name, tpc, fn in dbg.threads()]
@@ -489,38 +470,12 @@ class Engine:
                              for a, s in self._strings_bin[:4000]]
                             + [["live", "{:#x}".format(a), len(s), s, hit['encoding'], hit['region']]
                                for (a, s), hit in zip(self._strings_live, self._string_scan.get('hits', []))])
-        state['memory_width'] = self._memory_width
         state['edit_history'] = self.workspace.history()
         if state['process_state']=='stopped':
             state['breakpoint_details'] = self.workspace.breakpoints()
             state['instruction_info'] = self.workspace.code.info(pc) if pc else None
-        state['navigation'] = {'back':self._nav_index > 0, 'forward':self._nav_index < len(self._nav_history)-1}
         state["trace_status"] = self._trace_status()
         return state
-
-    def _watches_json(self) -> list:
-        out = []
-        for slot in (1, 2, 3):
-            b = self._watch(slot)
-            if b is None:
-                out.append(None)
-                continue
-            addr, length, label = b
-            data = self.dbg.read_memory(addr, length)
-            out.append({"slot": slot, "addr": addr, "len": length, "label": label,
-                        **snapshot.hex_json(addr, data or b"", width=self._memory_width)})
-        return out
-
-    def _watch(self, slot: int):
-        if not self.dbg.state:
-            return None
-        for w in self.dbg.state.watches:
-            if w.slot == slot:
-                return (w.addr, w.length, w.label)
-        return None
-
-    def _centered_read(self, addr: int, before_rows: int, total_rows: int = 64):
-        return self.dbg.read_around(addr, before=before_rows * 16, total=total_rows * 16)
 
     # ---- orchestration (port of ui/app.py _on_stop_event) --------------------
     def _forget_stop_event_identity(self) -> None:
@@ -1044,7 +999,6 @@ class Engine:
         if addr is None:
             return
         self._mem_follow = addr
-        self._mem_follow_len = int(a.get("len", 1) or 1)
         self._emit_state()
 
     def _c_resolve_address(self, a):
@@ -1055,15 +1009,7 @@ class Engine:
         addr = self._addr(a)
         if addr is None:
             return
-        if self._nav_index < 0:
-            self._nav_history = [self._disasm_follow or self.dbg.pc()]
-            self._nav_index = 0
-        if self._nav_history[self._nav_index] != addr:
-            self._nav_history = self._nav_history[:self._nav_index+1] + [addr]
-            self._nav_history = self._nav_history[-100:]
-            self._nav_index = len(self._nav_history)-1
         self._disasm_follow = addr
-        self._console("[disasm] browsing {:#x} (Snap to return to pc)".format(addr))
         self._emit_state()
 
     def _c_restore_view(self, a):
@@ -1077,28 +1023,25 @@ class Engine:
                for v in (center, memory)):
             raise ValueError('Invalid navigation address')
         self._disasm_follow, self._mem_follow = center, memory
-        self._mem_follow_len = 1
         self._emit({**self._build_state(), 'restore_token':a['token']})
         return {'restored':True}
 
     def _c_snap_pc(self, a):
         self._view_frame = None
-        if self.dbg.pc():
-            self._c_follow_disasm({'addr':self.dbg.pc()})
         self._disasm_follow = None
         self._emit_state()
-
-    def _c_navigate_history(self, a):
-        position = self._nav_index + (-1 if a.get('direction') == 'back' else 1)
-        if 0 <= position < len(self._nav_history):
-            self._nav_index = position
-            self._disasm_follow = self._nav_history[position]
-            self._emit_state()
 
     def _c_analysis(self, a):
         from macdbg.core.session_controller import analysis_command
         action = a.get('action')
-        result = analysis_command(self.dbg,self.tracer,action,{k:v for k,v in a.items() if k != 'action'})
+        params = {k:v for k,v in a.items() if k != 'action'}
+        depth = params.pop('depth', None) if action == 'tracer_config' else None
+        if depth is not None:
+            if type(depth) is not int or depth not in self._SCOPE_LABELS:
+                raise ValueError('Unknown caller filter')
+        result = analysis_command(self.dbg, self.tracer, action, params)
+        if depth is not None:
+            self.tracer.caller_depth = depth
         if action == 'patch_action' and a.get('operation') != 'list':
             self.workspace.edits.clear()
         if action == 'investigation' and a.get('operation') not in ('annotate','notes_import'):
@@ -1134,7 +1077,7 @@ class Engine:
         if self._view_frame and action in ('edit_register', 'undo'):
             raise ValueError('Return to frame 0 to edit live registers')
         result = self.workspace.command(action,{k:v for k,v in a.items() if k!='action'})
-        if action not in ('preferences','symbols','references','instruction','graph','dump','breakpoints','edit_history','save_launch','remove_launch'):
+        if action not in ('appearance','preferences','symbols','references','instruction','graph','dump','breakpoints','edit_history','save_launch','remove_launch'):
             self._emit_state()
         return result
 
@@ -1292,7 +1235,6 @@ class Engine:
             self._search_pos = (self._search_pos + 1) % len(self._search_hits)
             addr = self._search_hits[self._search_pos]
             self._mem_follow = addr
-            self._mem_follow_len = len(self._search_last or b"") or 1
             self._console("[search] hit {}/{} at {:#x}".format(
                 self._search_pos + 1, len(self._search_hits), addr))
             self._emit_state()
@@ -1323,7 +1265,7 @@ class Engine:
             self._emit_state()
             return
         self._search_hits, self._search_last, self._search_pos = hits, needle, 0
-        self._mem_follow, self._mem_follow_len = hits[0], len(needle)
+        self._mem_follow = hits[0]
         self._console("[search] {} hit(s); showing 1/{} at {:#x}".format(
             len(hits), len(hits), hits[0]))
         self._emit_state()
@@ -1396,7 +1338,7 @@ class Engine:
             if enabled == current:
                 return
             if enabled and key == 'all_anti' and not self.dbg.is_stopped_at_entry_point():
-                raise ValueError('Apply the debugger visibility preset at main entry')
+                raise ValueError('Apply the debugger visibility preset at program entry')
         self._active_defense_key = key
         if not hasattr(self, '_defense_failures'):
             self._defense_failures = {}
@@ -1662,6 +1604,7 @@ class Engine:
 
     def _trace_status(self) -> dict:
         return {"config": self.tracer.configuration(), "on": bool(self.tracer.enabled),
+                "depth": self.tracer.caller_depth,
                 "scope": self._SCOPE_LABELS.get(self.tracer.caller_depth,
                                                 str(self.tracer.caller_depth)),
                 "defenses": self._defense_states()}
@@ -1888,7 +1831,6 @@ class Engine:
         self._view_frame = None
         self._strings_live = []
         self._string_scan = {}
-        self._nav_history, self._nav_index = [], -1
 
     def _prepare_target_change(self):
         self._save_session()
@@ -1908,7 +1850,6 @@ class Engine:
         self._annot_cache = {}
         self._strings_bin = self._strings_live = []
         self._mem_follow = self._disasm_follow = None
-        self._nav_history, self._nav_index = [], -1
         self._all_anti_requested = False
         self._preset_prior = set()
         self._defense_failures = {}
@@ -2109,7 +2050,7 @@ Engine._COMMANDS = {
     'instruction_trace_run': Engine._c_instruction_trace_run,
     'workspace':Engine._c_workspace,
     'analysis':Engine._c_analysis, 'continue_entry':Engine._c_continue_entry,
-    'navigate_history':Engine._c_navigate_history, 'view_options':Engine._c_view_options,
+    'view_options':Engine._c_view_options,
     "step_in": Engine._c_step_in, "step_over": Engine._c_step_over,
     "step_out": Engine._c_step_out, "cont": Engine._c_cont,
     "interrupt": Engine._c_interrupt, "restart": Engine._c_restart,

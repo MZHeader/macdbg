@@ -25,15 +25,14 @@
       <button class="tb tb-step" data-act="step_out" title="Step out"><svg viewBox="0 0 24 24"><path d="M12 20v-9m0 0l-4 4m4-4l4 4M6 5h12" fill="none" stroke="currentColor" stroke-width="2"/></svg><em>out</em></button>
       <span class="tb-sep"></span>
       <button class="tb" data-act="toggle_bp" title="Toggle breakpoint at the selected line / PC"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="6"/></svg></button>
-      <button class="tb" data-act="snap_pc" title="Snap disassembly to PC"><svg viewBox="0 0 24 24"><path d="M12 4l4 6h-3v6h-2v-6H8z"/></svg></button>
       <span class="tb-sep"></span>
       <div class="tb-search">
         <svg viewBox="0 0 24 24"><path d="M10 4a6 6 0 1 0 3.5 10.9l4.3 4.3 1.4-1.4-4.3-4.3A6 6 0 0 0 10 4z"/></svg>
         <input id="goto" placeholder="Go to address / symbol / expression…  (⌘G)" spellcheck="false" autocomplete="off" />
       </div>
       <span class="tb-sep"></span>
+      <button class="mini" id="actions-button" aria-label="Command Palette">Command Palette</button>
       <button class="tb tb-wide" id="tb-tracer" data-act="trace_toggle" title="Toggle tracer"><svg viewBox="0 0 24 24"><path d="M3 12h4l3 8 4-16 3 8h4" fill="none" stroke="currentColor" stroke-width="2"/></svg><em id="tracer-state">Start trace</em></button>
-      <button class="tb" id="tb-scope" data-act="trace_scope" title="Cycle trace scope"><em class="mono" id="scope-label">balanced</em></button>
       <span class="tb-sep"></span>
       <div class="tb-target" title="current target">
         <span class="mono" id="menu-target">—</span>
@@ -45,6 +44,7 @@
       <nav id="sidebar" aria-label="Workspace">
         <div class="side-scroll scroll" id="views"></div>
         <div class="side-footer">
+          <button id="notes-open" class="side-item" title="Notes" aria-label="Notes"><span>Notes</span><small id="count-notes"></small></button>
           <button id="recent-button" class="side-item" title="Recent targets" aria-label="Recent targets"><span>Recent</span></button>
           <button id="settings-button" class="side-item" title="Workspace settings" aria-label="Workspace settings"><span>Settings</span></button>
         </div>
@@ -60,52 +60,45 @@
             <span id="function-name" class="mono"></span>
             <span id="browse-address" class="mono"></span>
           </div>
-          <span id="thread-context"></span>
           <button id="return-pc" class="mini" title="Return to current instruction">Return to PC</button>
+          <button class="mini" id="defense-summary" title="Analysis Setup">Analysis Setup</button>
           <button id="focus-view" class="icon-button" title="Focus view" aria-label="Focus view"></button>
         </div>
-        <div class="analysis-strip">
-          <span id="stop-explanation">Open a target to begin</span>
+        <div class="analysis-strip hidden" role="status">
+          <span id="loader-hint" class="hidden">Program entry stops after initializers. Continue may run to exit.</span>
           <span id="run-warning" role="status"></span>
           <button class="mini hidden" id="pending-review">Review decision</button>
-          <button class="mini hidden" id="continue-entry">Continue to entry</button>
-          <button class="mini" id="defense-summary" title="Analysis Setup">Analysis Setup</button>
-          <button class="mini" id="actions-button">Actions</button>
+          <button class="mini hidden" id="continue-entry">Run to program entry</button>
         </div>
     <div id="main"><div id="cpu-workspace"><div id="cpu-left"><section class="panel panel-disasm col-left" data-pane="disasm">
           <header class="panel-head">
             <span class="dot"></span> Disassembly
-            <span class="head-sub mono" id="disasm-status"></span>
             <span class="head-spacer"></span>
             <button class="mini" id="toggle-bytes" aria-pressed="true">Bytes</button>
-            <button class="mini" data-bottab="graph">Graph</button>
-            <button class="mini" data-bottab="references">References</button>
           </header>
           <div class="disasm scroll" id="disasm" tabindex="0"></div>
-        <div id="instruction-info" class="instruction-info">Select an instruction for details.</div></section><div class="workspace-split horizontal" data-drag="top"></div><section class="panel panel-mem">
+        <div id="instruction-info" class="instruction-info hidden"></div></section><div class="workspace-split horizontal" data-drag="top"></div><section class="panel panel-mem">
             <div class="tabstrip" id="mem-tabs">
-              <div class="tab active" data-memtab="memory">Dump 1</div>
-
-              <div class="tab" data-memtab="watch1">Dump 2</div>
-              <div class="tab" data-memtab="watch2">Dump 3</div>
-              <div class="tab" data-memtab="watch3">Dump 4</div>
+              <button class="tab active" data-memtab="0">Memory 1</button>
+              <button class="tab" data-memtab="1">Memory 2</button>
+              <button class="tab" data-memtab="2">Memory 3</button>
+              <button class="tab" data-memtab="3">Memory 4</button>
             </div>
             <div class="mem-addrbar" id="mem-addrbar">
-              <button class="mini" id="dump-back" title="Previous dump location">←</button><button class="mini" id="dump-forward" title="Next dump location">→</button>
+              <button class="mini" id="dump-back" title="Previous memory location">←</button><button class="mini" id="dump-forward" title="Next memory location">→</button>
               <input id="mem-addr" class="mono" placeholder="address / expression" spellcheck="false" autocomplete="off" />
               <span class="mono head-sub" id="mem-follow-info"></span>
             </div>
-            <div class="memory-tools"><select id="dump-format" aria-label="Dump format"><option value="hex">Hex + ASCII</option><option value="pointers">Pointers</option><option value="u32">Unsigned 32-bit</option><option value="u64">Unsigned 64-bit</option><option value="f32">Float 32-bit</option><option value="f64">Float 64-bit</option><option value="utf16">UTF-16 LE</option></select><button class="mini" id="dump-edit">Edit selection</button><button class="mini" id="undo-edit">Undo edit</button>
-              <label>Bytes/row <select id="memory-width"><option>16</option><option>8</option></select></label>
-              <button class="mini" id="snapshot-memory">Snapshot bytes + strings</button>
-              <select id="memory-baseline" aria-label="Memory snapshot baseline"></select>
-              <button class="mini" id="compare-memory">Compare</button>
+            <div class="memory-tools"><select id="dump-format" aria-label="Memory format"><option value="hex">Hex + ASCII</option><option value="pointers">Pointers</option><option value="u32">Unsigned 32-bit</option><option value="u64">Unsigned 64-bit</option><option value="f32">Float 32-bit</option><option value="f64">Float 64-bit</option><option value="utf16">UTF-16 LE</option></select><button class="mini" id="dump-edit" title="Edit selected bytes">Edit</button><button class="mini" id="undo-edit" title="Undo last edit">Undo</button>
+              <label>Row <select id="memory-width" aria-label="Bytes per row"><option value="16">16 B</option><option value="8">8 B</option></select></label>
+              <select class="mini" id="memory-snapshots" aria-label="Memory snapshots" disabled>
+                <option value="">Snapshots</option>
+                <option value="capture">Take snapshot</option>
+                <optgroup label="Compare with"></optgroup>
+              </select>
             </div>
             <div class="dump-body"><div class="hexview scroll" id="memory" data-pane="memory" tabindex="0"></div><div id="dump-comparison" class="scroll hidden"></div></div><div id="dump-selection" class="selection-status">Click a byte; Shift-click or drag to select a range.</div>
 
-            <div class="hexview scroll hidden" id="watch1" data-pane="watch1" data-slot="1"></div>
-            <div class="hexview scroll hidden" id="watch2" data-pane="watch2" data-slot="2"></div>
-            <div class="hexview scroll hidden" id="watch3" data-pane="watch3" data-slot="3"></div>
           </section></div><div class="workspace-split vertical" data-drag="left"></div><div id="cpu-right"><section class="panel panel-regs" data-pane="regs">
             <header class="panel-head"><span class="dot"></span> Registers<span id="context-label"></span><span class="head-spacer"></span><button class="mini hidden" id="context-live">Frame 0</button></header>
             <div id="pinned-regs" class="pinned-regs"></div>
@@ -137,7 +130,7 @@
             <div class="table-wrap scroll hidden" id="tb-callstack" data-pane="callstack"><table class="grid" id="cs-table"></table></div>
             <div class="table-wrap scroll hidden" id="tb-threads" data-pane="threads"><table class="grid" id="th-table"></table></div>
             <div class="table-wrap scroll hidden" id="tb-modules" data-pane="modules"><table class="grid" id="mod-table"></table></div>
-            <div class="table-wrap scroll hidden" id="tb-strings" data-pane="strings"><div class="view-toolbar"><select id="string-encoding" aria-label="Live string encoding"><option value="utf8">UTF-8</option><option value="utf16">UTF-16 LE</option><option value="both">Both encodings</option></select><button class="mini" id="strings-rescan">Scan live strings</button><span class="m-hint" id="scan-coverage"></span></div><table class="grid" id="str-table"></table></div>
+            <div class="table-wrap scroll hidden" id="tb-strings" data-pane="strings"><div class="view-toolbar"><select id="string-encoding" aria-label="Live string encoding"><option value="utf8">UTF-8</option><option value="utf16">UTF-16 LE</option><option value="both">Both encodings</option></select><button class="mini" id="strings-rescan">Search process strings</button><span class="m-hint" id="scan-coverage"></span></div><table class="grid" id="str-table"></table></div>
             <div class="table-wrap scroll hidden" id="tb-patches" data-pane="patches"><table class="grid" id="patch-table"></table><h4>UI edit history</h4><table class="grid" id="edit-table"></table></div>
             <section class="tool-browser hidden" id="tb-activity">
               <div class="view-toolbar"><input id="activity-query" type="search" aria-label="Filter activity" placeholder="Filter activity by command, category, PID or thread"/>
@@ -178,7 +171,7 @@
             </div>
           </div>
         </section></div></div><section class="panel panel-console" data-pane="console">
-          <header class="panel-head"><span class="dot"></span> Console <span class="head-sub">lldb command interpreter</span><span class="head-spacer"></span><button class="mini" id="console-toggle">Show console</button></header>
+          <header class="panel-head"><span class="dot"></span> Console<span class="head-spacer"></span><button class="mini" id="console-toggle">Show console</button></header>
           <div class="console-log scroll" id="console"></div>
           <div class="console-input">
             <span class="cmd-prompt mono">lldb&gt;</span>
@@ -194,13 +187,12 @@
     <!-- Status bar -->
     <div class="statusbar">
       <button id="cancel-scan" class="mini hidden">Cancel memory scan</button>
-      <div class="st st-state"><span class="st-dot"></span><span id="st-msg">starting…</span></div>
+      <div class="st st-state"><span class="st-dot"></span><span id="st-msg" role="status">Starting…</span></div>
       <div class="st mono" id="status-target"></div>
       <div class="st-spacer"></div>
-      <div class="st" id="status-trace"></div>
+      <div class="st mono" id="thread-context"></div>
       <div class="st mono" id="st-addr"></div>
       <div class="st mono" id="st-triple"></div>
-      <div class="st mono" id="st-time">00:00:00</div>
     </div>
 
     <!-- Context menu + modal host (populated by app.js) -->

@@ -1,12 +1,12 @@
 (function (root) {
   'use strict';
   const ACTION_INFO = {
-    trace_scope: ['Cycle API trace scope', 'Mod+Y'],
+    trace_scope: ['Cycle trace caller filter', 'Mod+Y'],
     trace_clear: ['Clear API trace', 'Mod+K'],
-    time_machine: ['History / recorded instructions', ''],
+    time_machine: ['Instruction History', ''],
     record_instructions: ['Record instructions', ''],
     assemble: ['Assemble at selection', ''],
-    environment: ['Signals, child processes and offline connectivity', ''],
+    environment: ['Process Settings', ''],
     run: ['Run / continue', 'F9'],
     step_in: ['Step into', 'F7'],
     step_over: ['Step over', 'F8'],
@@ -39,7 +39,7 @@
     focus: ['Focus panel / restore layout', 'Mod+Shift+F'],
     sidebar: ['Toggle sidebar', 'Mod+Shift+B'],
     settings: ['Workspace and shortcut settings', ''],
-    actions: ['Search application actions', 'Mod+P'],
+    actions: ['Command Palette', 'Mod+P'],
   };
   const DEFAULT_KEYS = Object.fromEntries(Object.entries(ACTION_INFO)
     .filter(([, definition]) => definition[1])
@@ -154,6 +154,18 @@
     if (filter === 'missing') return kind === 'entry' || kind === 'unavailable';
     return kind === filter;
   }
+  function stopSummary(st) {
+    if (st.process_state==='exited') return 'Exited · code '+st.exit_code;
+    if (st.process_state!=='stopped') return st.process_state==='none' ? 'Open a target or attach to a process' : st.process_state;
+    if (st.pending_decision) return 'Awaiting '+st.pending_decision+' decision';
+    if (st.before_initializers) return 'Loader · before initializers';
+    if (st.at_entry) return 'Program entry';
+    const stop=st.stop || {};
+    if (stop.reason==='breakpoint') return 'Breakpoint #'+stop.bp_id+'.'+stop.loc_id;
+    if (stop.reason==='watchpoint') return 'Watchpoint #'+stop.wp_id;
+    if (stop.reason==='step') return 'Step complete';
+    return (stop.text || 'Paused').replace(/^\[stop\] /,'');
+  }
   function navigationTrail(limit=100) {
     const back=[], forward=[];
     return {
@@ -207,7 +219,7 @@
       return (alternate?' block-alt':'')+(padding?' padding-insn':'');
     });
   }
-  const api={navigationTrail,registerGroups,codeStyles,traceCalls,traceResult,matchesTraceResult,zoomShortcut,zoomLevel,bindings,ACTION_INFO,DEFAULT_KEYS,X64_KEYS,hex,parseHex,range,historyPush,typed,keyName,matches,encodeUtf16};
+  const api={stopSummary,navigationTrail,registerGroups,codeStyles,traceCalls,traceResult,matchesTraceResult,zoomShortcut,zoomLevel,bindings,ACTION_INFO,DEFAULT_KEYS,X64_KEYS,hex,parseHex,range,historyPush,typed,keyName,matches,encodeUtf16};
   if (typeof module!=='undefined' && module.exports) module.exports=api;
   else root.MacdbgWorkspaceModel=api;
 })(typeof window!=='undefined'?window:globalThis);

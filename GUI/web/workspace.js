@@ -8,7 +8,7 @@
       const esc=u.esc, hx=u.hx;
       const call=(action,args={})=>u.cmdSync('workspace',{action,...args});
       let settings={}, recent=[], launches=[], view='cpu', activeDump=0, state=null, infoRequest=0, stackRequest=0, symbolRequest=0;
-      let selectedOperand=null, selection=null, anchor=null, dragging=false, lastFollow=null, refreshTimer=null, pendingSnapshot=null, comparisonId=null, comparisonRequest=0;
+      let selectedOperand=null, selection=null, anchor=null, dragging=false, lastFollow=null, refreshTimer=null, baselineId=null, comparisonId=null, comparisonRequest=0;
       let symbols=[], symbolNext=0, references=[], referenceNext=0, graph=null, overview=false;
       const dumps=Array.from({length:4},()=>({addr:null,history:[],index:-1,data:null,request:0,scroll:0}));
       const keys=()=>M.bindings(settings.shortcuts);
@@ -71,8 +71,8 @@
           const name = aliases[control.dataset.act] || control.dataset.act;
           if (actions.has(name)) control.title = [actions.get(name)[1],shortcut(name)].filter(Boolean).join(' · ');
         });
-        $('#cmd').placeholder = ['LLDB command','↑/↓ history','Tab complete',shortcut('actions') && shortcut('actions')+' actions'].filter(Boolean).join(' · ');
-        $('#actions-button').textContent = ['Actions',shortcut('actions')].filter(Boolean).join(' ');
+        $('#cmd').placeholder = ['LLDB command','↑/↓ history','Tab complete',shortcut('actions') && shortcut('actions')+' commands'].filter(Boolean).join(' · ');
+        $('#actions-button').textContent = ['Command Palette',shortcut('actions')].filter(Boolean).join(' ');
         $('#goto').placeholder = ['Go to address / symbol / expression…',shortcut('goto')].filter(Boolean).join('  ');
         $('#defense-summary').title = ['Analysis Setup',shortcut('defenses')].filter(Boolean).join(' · ');
         $('#keybar').classList.toggle('hidden',!settings.show_shortcuts);
@@ -116,6 +116,8 @@
         if(item.view!=='cpu' || item.run!==state.run_id)return;
         // Never interpret stale anonymous addresses or byte selections at a later stop.
         if(item.stop!==state.stop_id) {
+          refreshDump();
+          refreshStack();
           toast('The stop changed. Showing the current CPU state.');
           return;
         }
@@ -137,27 +139,29 @@
         if(name==='symbols' && mode!=='restore')loadSymbols(false);
         if(name==='graph' && mode!=='restore') loadGraph();
         if(name==='references' && state && !$('#reference-address').value) $('#reference-address').value=hx(address());
-        if(name==='cpu') {renderDump();selectionInfo();}
+        if(name==='cpu' && paused() && mode==='view') {
+          refreshDump();
+          refreshStack();
+          if(comparisonId) compare(comparisonId,false);
+        }
         decorateTables();
         advanced.show(name);
         if(name==='activity') u.refreshActivity();
         if(name==='trace') u.rebuildTrace();
       }
       function setConsole(open) {settings.console_open=open;applySettings();saveSettings({console_open:open});if(open)$('#cmd').focus();}
-      function paneForMemory(which) {return which==='memory'?0:Math.max(0,Number(which.replace('watch','')));}
-      function selectDump(which, viaTab=false) {
-        if(viaTab && activeDump!==paneForMemory(which))shell.enter('cpu','tab');
+      function selectDump(slot, viaTab=false) {
+        if (!paused() || !Number.isInteger(slot) || slot<0 || slot>=dumps.length) return;
+        if(viaTab && activeDump!==slot)shell.enter('cpu','tab');
         dumps[activeDump].scroll=$('#memory').scrollTop;
-        activeDump=typeof which==='number'?which:paneForMemory(which);
-        if(activeDump>3)activeDump=0;
-        $$('#mem-tabs .tab').forEach((t,i)=>t.classList.toggle('active',i===activeDump));
-        $('#memory').classList.remove('hidden');['watch1','watch2','watch3'].forEach(id=>$('#'+id).classList.add('hidden'));
-        $('#mem-addrbar').classList.remove('hidden');
+        activeDump=slot;
+        $$('#mem-tabs .tab').forEach((t,i)=>t.classList.toggle('active',i===slot));
         selection=null;anchor=null;selectedOperand=null;
         $('#dump-format').value=(settings.dump_formats||['hex','hex','hex','hex'])[activeDump];
-        if(dumps[activeDump].addr==null && state) M.historyPush(dumps[activeDump],state.pc);
-        if(dumps[activeDump].addr!=null) {lastFollow=dumps[activeDump].addr;u.cmd('follow_mem',{addr:lastFollow});}
-        refreshDump();
+        const model=dumps[slot];
+        if(model.addr==null) M.historyPush(model,state.pc);
+        lastFollow=model.addr;
+        u.cmd('follow_mem',{addr:lastFollow});
       }
       function followMemory(value,slot=activeDump) {
         if(!paused()){toast('Pause the target to follow live memory.');return;}
@@ -168,10 +172,10 @@
       }
       async function refreshDump() {
         const index=activeDump, model=dumps[index];
-        if(!paused() || model.addr==null)return;
+        if(!paused() || model.addr==null || view!=='cpu')return;
         const request=++model.request,pid=state.process_id;
         const result=await call('dump',{address:hx(model.addr),size:512});
-        if(!result || request!==model.request || !state || state.process_id!==pid)return;
+        if(!result || request!==model.request || !paused() || state.process_id!==pid)return;
         model.data=result;if(selection && (selection.addr<result.addr||selection.addr+selection.size>result.addr+result.bytes.length)){selection=null;anchor=null;}if(index===activeDump)renderDump();
       }
       function changedByte(addr) {
@@ -182,7 +186,7 @@
         $('#dump-back').disabled=model.index<=0;$('#dump-forward').disabled=model.index>=model.history.length-1;
         if(!data){$('#memory').innerHTML='<div class="empty-note">Follow an address to inspect this dump.</div>';return;}
         $('#mem-addr').value=hx(model.addr);
-        const format=$('#dump-format').value,width=+(state.memory_width||16);
+        const format=$('#dump-format').value,width=+(state.memory?.width||16);
         let html='';
         if(format==='hex') {
           for(let offset=0;offset<data.bytes.length;offset+=width) {
@@ -199,7 +203,7 @@
         }
         $('#memory').innerHTML=html || '<div class="empty-note">Memory is unreadable.</div>';
         $('#memory').scrollTop=model.scroll;
-        $('#mem-follow-info').textContent='Dump '+(activeDump+1)+' · '+data.bytes.length+' bytes'+(data.complete?'':' · partial read');
+        $('#mem-follow-info').textContent=[state.memory?.search, data.bytes.length+' bytes', data.complete?'':'partial read'].filter(Boolean).join(' · ');
         selectionInfo();
       }
       function selectionInfo() {
@@ -227,7 +231,7 @@
           if(mode==='hex')output=M.parseHex(text);
           else if(mode==='utf16')output=M.encodeUtf16(text);
           else output=Array.from(new TextEncoder().encode(text));
-          if(await call('edit_memory',{address:hx(range.addr),hex:M.hex(output)}))refreshDump();
+          await call('edit_memory',{address:hx(range.addr),hex:M.hex(output)});
         } catch(e){toast(e.message);}
       }
       function inlineByte(cell,firstKey) {
@@ -239,13 +243,14 @@
         const commit=async()=>{if(done)return;done=true;try{
           const bytes=ascii?Array.from(new TextEncoder().encode(input.value)):M.parseHex(input.value);
           if(bytes.length!==1)throw new Error('Inline editing accepts one byte. Use Edit selection for longer text.');
-          await call('edit_memory',{address:hx(addr),hex:M.hex(bytes)});refreshDump();
+          await call('edit_memory',{address:hx(addr),hex:M.hex(bytes)});
         }catch(e){toast(e.message);renderDump();}};
         input.onkeydown=e=>{e.stopPropagation();if(e.key==='Enter'){e.preventDefault();commit();}if(e.key==='Escape'){done=true;renderDump();}};
         input.onblur=()=>{if(!done){done=true;renderDump();}};
       }
       async function refreshStack() {
-        if(!paused() || !state.sp)return;
+        if(view!=='cpu')return;
+        if(!paused() || !state.sp){$('#stack').replaceChildren();return;}
         const request=++stackRequest,sp=state.sp,pid=state.process_id;
         const result=await call('dump',{address:hx(sp),size:256});
         if(!result || request!==stackRequest || state.process_id!==pid)return;
@@ -325,7 +330,13 @@
       function renderBreakpoints() {
         $('#bp-hardware').checked=!!state?.trace_status?.defenses?.hw_bps;
         $('#bp-hardware').disabled=!paused();
-        const details=state && state.breakpoint_details;if(!details)return;
+        const details=state?.breakpoint_details;
+        if(!details){
+          $('#bp-table').replaceChildren();
+          $('#wp-table').replaceChildren();
+          $('#breakpoint-budget').textContent='Pause a target to inspect breakpoints.';
+          return;
+        }
         const h=details.hardware||{};$('#breakpoint-budget').textContent=h.capacity?`Instruction hardware slots: ${h.used}/${h.capacity} · data watchpoints have a separate pool`:'';
         $('#bp-table').innerHTML='<thead><tr><th>ID</th><th>Type</th><th>Enabled</th><th>Hits</th><th>Location</th><th>Condition</th><th>Actions</th></tr></thead><tbody>'+details.rows.map(r=>`<tr data-bpid="${r.id}" data-addr="${r.locations.length?r.locations[0].addr:''}"><td>${r.id}</td><td>${esc(r.kind)}</td><td>${r.enabled?'✓':'—'}</td><td>${r.hits}</td><td>${esc(r.locations.map(l=>l.label).join(', ')||'Pending symbol')}</td><td>${esc(r.condition)}</td><td>${r.commands.length} command(s)${r.one_shot?' · one-shot':''}</td></tr>`).join('')+'</tbody>';
         $('#wp-table').innerHTML='<thead><tr><th>ID</th><th>Address</th><th>Bytes</th><th>Access</th><th>Enabled</th><th>Hits</th><th>Condition</th></tr></thead><tbody>'+details.watchpoints.map(w=>`<tr data-wpid="${w.id}"><td>${w.id}</td><td>${hx(w.addr)}</td><td>${w.size}</td><td>${esc(w.access)}</td><td>${w.enabled?'✓':'—'}</td><td>${w.hits}</td><td>${esc(w.condition)}</td></tr>`).join('')+'</tbody>';
@@ -350,16 +361,34 @@
         const history=(state.edit_history||{});$('#undo-edit').disabled=!history.can_undo;
         $('#edit-table').innerHTML='<thead><tr><th>Change</th><th>Before</th><th>After</th><th>Stop</th></tr></thead><tbody>'+(history.edits||[]).slice().reverse().map(e=>`<tr><td>${esc(e.kind==='memory'?hx(e.address):e.name)}</td><td>${esc(e.before)}</td><td>${esc(e.after)}</td><td>${e.stop}</td></tr>`).join('')+'</tbody>';
       }
-      async function undo() {if(await call('undo'))refreshDump();}
-      async function snapshot() {
-        const model=dumps[activeDump];if(model.addr==null)return;
-        const size=selection?selection.size:256,addr=selection?selection.addr:model.addr;
-        const result=await u.analysis('memory_snapshot',{addr,size,label:'Dump '+(activeDump+1)});
-        if(result){pendingSnapshot=result.id;$('#memory-baseline').value=String(result.id);toast('Captured '+result.size+' bytes and '+result.strings.length+' strings.');}
+      function undo() {return call('undo');}
+      function updateSnapshots() {
+        const menu=$('#memory-snapshots'), snapshots=state.memory_analysis?.snapshots || [];
+        menu.disabled=!paused();
+        const group=menu.querySelector('optgroup');
+        group.hidden=!snapshots.length;
+        if (!snapshots.some(s=>s.id===baselineId)) baselineId=snapshots.at(-1)?.id ?? null;
+        group.replaceChildren(...snapshots.map(s=>new Option('#'+s.id+' · '+s.label+' · '+hx(s.addr)+' · '+s.size+' B',s.id)));
+        menu.options[0].textContent=snapshots.length?'Snapshots ('+snapshots.length+')':'Snapshots';
+        menu.value='';
       }
-      async function compare(result=null,navigate=true) {
-        const request=++comparisonRequest;result=result||await u.analysis('memory_compare',{id:comparisonId&&!navigate?comparisonId:$('#memory-baseline').value});if(!result||request!==comparisonRequest)return;comparisonId=result.id;
-        const panel=$('#dump-comparison');panel.classList.remove('hidden');panel.innerHTML='<button class="mini" id="close-comparison">Close comparison</button><p>'+result.changed_bytes+' changed bytes'+(result.complete?'':' · partial read')+'</p>'+result.changes.map(r=>`<div class="diff-row"><b>${esc(r.addr)}</b><div class="diff-before">Before ${esc(r.before)}</div><div class="diff-after">After  ${esc(r.after)}</div></div>`).join('')+'<b>New strings</b><pre>'+esc(result.strings_added.map(s=>s.addr+' '+s.text).join('\n')||'(none)')+'</pre>';
+      async function snapshot() {
+        const model=dumps[activeDump];
+        if(!paused()||model.addr==null){toast('Pause the target and open memory first.');return;}
+        const size=selection?.size ?? 256, addr=selection?.addr ?? model.addr;
+        const result=await u.analysis('memory_snapshot',{addr,size,label:'Memory '+(activeDump+1)});
+        if(result){
+          baselineId=result.id;
+          toast('Snapshot #'+result.id+' · '+result.size+' bytes · '+result.strings.length+' strings');
+        }
+      }
+      async function compare(id=baselineId,navigate=true) {
+        if(!paused() || id==null){toast('Take a memory snapshot while paused first.');return;}
+        const request=++comparisonRequest;
+        const result=await u.analysis('memory_compare',{id});
+        if(!result||request!==comparisonRequest)return;
+        baselineId=comparisonId=result.id;
+        const panel=$('#dump-comparison');panel.classList.remove('hidden');panel.innerHTML='<button class="mini" id="close-comparison">Close comparison</button><p>Snapshot #'+result.id+' · '+result.changed_bytes+' changed bytes'+(result.complete?'':' · partial read')+'</p>'+result.changes.map(r=>`<div class="diff-row"><b>${esc(r.addr)}</b><div class="diff-before">Before ${esc(r.before)}</div><div class="diff-after">After  ${esc(r.after)}</div></div>`).join('')+'<b>New strings</b><pre>'+esc(result.strings_added.map(s=>s.addr+' '+s.text).join('\n')||'(none)')+'</pre>';
         button(panel,'Export full comparison',async()=>{
           const saved=await u.analysis('memory_export',{id:result.id});
           if(saved) dialog('Saved comparison','<p class="file-path">'+esc(saved.path)+'</p>');
@@ -477,11 +506,11 @@
         ['zoom_reset','Actual size (⌘0)',()=>zoomBy(0)],
         ['notes','Comments and bookmarks',investigation.showNotes],
         ...['cpu','activity','runs','threads','callstack','modules','patches','regions','strings','breakpoints','trace'].map(name => [
-          'view_'+name,'Open '+({regions:'memory map',callstack:'call stack',trace:'API Trace',cpu:'CPU'}[name] || name),()=>showView(name)]),
+          'view_'+name,'Open '+window.MacdbgShell.labels[name],()=>showView(name)]),
         ...Object.entries(M.ACTION_INFO).map(([name,[label]])=>[name,label,handlers[name]])
       ];
       function openActions() {
-        const dlg=dialog('Application actions','<input class="m-input" id="action-search" placeholder="Try: break on write, snapshot, callers…"/><div id="action-list"></div>');let items=Array.from(ACTIONS),index=0;
+        const dlg=dialog('Command Palette','<input class="m-input" id="action-search" placeholder="Try: break on write, snapshot, callers…"/><div id="action-list"></div>');let items=Array.from(ACTIONS),index=0;
         const draw=()=>{$('#action-list').innerHTML=items.map((a,i)=>`<div class="action-row${i===index?' selected':''}" data-action-choice="${i}"><span>${esc(a[1])}</span><small>${esc(keys()[a[0]]||'')}</small></div>`).join('');$$('[data-action-choice]').forEach(n=>n.onclick=()=>{const a=items[+n.dataset.actionChoice];u.closeModal();a[2]();});};
         $('#action-search').oninput=()=>{const words=$('#action-search').value.toLowerCase().split(/\s+/);items=ACTIONS.filter(a=>words.every(w=>(a[0]+' '+a[1]).toLowerCase().includes(w)));index=0;draw();};
         $('#action-search').onkeydown=e=>{if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();index=Math.max(0,Math.min(items.length-1,index+(e.key==='ArrowDown'?1:-1)));draw();}if(e.key==='Enter'&&items[index]){e.preventDefault();u.closeModal();items[index][2]();}};
@@ -529,7 +558,7 @@
           const rows=state.disasm||[],index=rows.findIndex(r=>r.addr===address()),next=rows[Math.max(0,Math.min(rows.length-1,index+(e.key==='ArrowDown'?1:-1)))];if(next){u.select(next.addr);$('#disasm .drow[data-addr="'+next.addr+'"]').scrollIntoView({block:'nearest'});}return true;
         }
         if(!editable && e.target.closest('#memory') && ['PageUp','PageDown'].includes(e.key)){followMemory(Math.max(0,(dumps[activeDump].addr||0)+(e.key==='PageDown'?512:-512)));return true;}
-        if(!editable && !e.altKey && e.target.closest('#memory') && selection && ['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key)){const delta={ArrowLeft:-1,ArrowRight:1,ArrowUp:-(state.memory_width||16),ArrowDown:(state.memory_width||16)}[e.key];chooseByte((e.shiftKey?selection.addr+selection.size-1:selection.addr)+delta,e.shiftKey);return true;}
+        if(!editable && !e.altKey && e.target.closest('#memory') && selection && ['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key)){const delta={ArrowLeft:-1,ArrowRight:1,ArrowUp:-(state.memory?.width||16),ArrowDown:(state.memory?.width||16)}[e.key];chooseByte((e.shiftKey?selection.addr+selection.size-1:selection.addr)+delta,e.shiftKey);return true;}
         if(!editable && e.target.closest('#memory') && /^[\da-f]$/i.test(e.key) && !e.metaKey && !e.ctrlKey && selection && selection.size===1){const cell=$('#memory .byte-cell[data-byte="'+selection.addr+'"]');if(cell)inlineByte(cell,e.key);return true;}
         for(const [name,binding] of Object.entries(keys()))if(M.matches(e,binding)){
           if(editable && !/^F\d+$/.test(e.key) && !['actions','pause','console'].includes(name))return false;
@@ -548,7 +577,12 @@
         $('#dump-format').onchange=()=>{selection=null;anchor=null;const formats=(settings.dump_formats||['hex','hex','hex','hex']).slice();formats[activeDump]=$('#dump-format').value;saveSettings({dump_formats:formats});renderDump();};
         $('#dump-back').onclick=()=>dumpHistory(-1);$('#dump-forward').onclick=()=>dumpHistory(1);
         $('#dump-edit').onclick=()=>editSelection($('#dump-format').value==='utf16'?'utf16':'hex');$('#undo-edit').onclick=undo;
-        $('#snapshot-memory').onclick=snapshot;$('#compare-memory').onclick=()=>compare();
+        $('#memory-snapshots').onchange=e=>{
+          const value=e.target.value;
+          e.target.value='';
+          if(value==='capture')snapshot();
+          else if(value)compare(Number(value));
+        };
         $('#new-breakpoint').onclick=()=>editBreakpoint();$('#new-watchpoint').onclick=()=>editWatchpoint();
         $('#memory').onmousedown=e=>{const cell=e.target.closest('[data-byte]');if(!cell||e.button!==0||e.target.matches('input'))return;e.preventDefault();$('#memory').focus();chooseByte(+cell.dataset.byte,e.shiftKey);if(!e.shiftKey && cell.dataset.size)chooseByte(+cell.dataset.byte+Number(cell.dataset.size)-1,true);dragging=true;};
         $('#memory').onmouseover=e=>{const cell=e.target.closest('[data-byte]');if(dragging&&cell)chooseByte(+cell.dataset.byte,true);};document.addEventListener('mouseup',()=>dragging=false);
@@ -559,24 +593,43 @@
         $('#graph-refresh').onclick=loadGraph;$('#graph-overview').onclick=()=>{overview=!overview;renderGraph();};$('#graph-zoom').oninput=()=>$('#graph-canvas').style.transform='scale('+$('#graph-zoom').value/100+')';
         $$('.workspace-split').forEach(split=>split.onmousedown=e=>{e.preventDefault();const box=$('#cpu-workspace').getBoundingClientRect(),top=split.dataset.drag==='top';let value;const move=event=>{value=Math.max(30,Math.min(80,100*(top?event.clientY-box.top:event.clientX-box.left)/(top?box.height:box.width)));document.documentElement.style.setProperty(top?'--cpu-top':'--cpu-left',value+'%');};const up=()=>{document.removeEventListener('mousemove',move);document.removeEventListener('mouseup',up);if(value!=null)saveSettings({[top?'top_percent':'left_percent']:value});};document.addEventListener('mousemove',move);document.addEventListener('mouseup',up);});
       }
-      function dumpHistory(direction){const m=dumps[activeDump],next=m.index+direction;if(next<0||next>=m.history.length)return;showView('cpu','jump');m.index=next;m.addr=m.history[next];lastFollow=m.addr;u.cmd('follow_mem',{addr:m.addr});refreshDump();}
+      function dumpHistory(direction){const m=dumps[activeDump],next=m.index+direction;if(next<0||next>=m.history.length)return;showView('cpu','jump');m.index=next;m.addr=m.history[next];lastFollow=m.addr;u.cmd('follow_mem',{addr:m.addr});}
       function onState(next) {
         const changed=!state||state.run_id!==next.run_id;state=next;
         shell.update(next);
         const restoringItem=restoring && restoring.token===next.restore_token ? restoring.item : null;
         if(changed){
           restoring=null;
-          symbols=[];references=[];symbolQuery=referenceQuery='';symbolNext=referenceNext=0;selectedOperand=null;
+          activeDump=0;
+          $$('#mem-tabs .tab').forEach((t,i)=>t.classList.toggle('active',i===0));
+          $('#dump-format').value=settings.dump_formats?.[0]||'hex';
+          symbols=[];references=[];baselineId=null;symbolQuery=referenceQuery='';symbolNext=referenceNext=0;selectedOperand=null;
           $('#reference-address').value='';
           for(const id of ['symbol-table','reference-table','graph-canvas','regions-table','wp-table']) $('#'+id).replaceChildren();
           for(const id of ['reference-coverage','symbol-count','graph-title','graph-coverage']) $('#'+id).textContent='';
+          if(view==='runs') investigation.refresh();
+          for(const model of dumps) {
+            Object.assign(model,{addr:null,data:null,history:[],index:-1,scroll:0});
+            model.request++;
+          }
+          selection=anchor=lastFollow=comparisonId=null;
+          ++symbolRequest;
+          ++comparisonRequest;
+          graph=null;
+          $('#dump-comparison').classList.add('hidden');
+          // Older sessions stored extra memory tab addresses as watches.
+          for(const w of next.saved_watches||[]) {
+            if (w.slot>=1 && w.slot<dumps.length && Number.isSafeInteger(w.addr))
+              M.historyPush(dumps[w.slot],w.addr);
+          }
         }
         if(!paused()){
           ++infoRequest;
+          ++stackRequest;
+          $('#stack').replaceChildren();
+          $('#memory').replaceChildren();
           $('#instruction-info').classList.add('hidden');
         }
-        if(changed && view==='runs') investigation.refresh();
-        if(changed){dumps.forEach(m=>{m.addr=null;m.data=null;m.history=[];m.index=-1;m.request++;m.scroll=0;});selection=null;anchor=null;lastFollow=null;infoRequest++;symbolRequest++;graph=null;comparisonId=null;comparisonRequest++;$('#dump-comparison').classList.add('hidden');}
         if(restoringItem && !changed) {
           restoring=null;
           activeDump=restoringItem.dump;
@@ -598,13 +651,12 @@
           if(dumps[activeDump].addr==null)M.historyPush(dumps[activeDump],state.pc);
           refreshDump();refreshStack();populateModules();
           if(address()===state.pc && !state.disasm_center)renderInfo(state.instruction_info);else selected(address());
-          renderBreakpoints();if(view==='graph')loadGraph();
-          if(comparisonId){if((state.memory_analysis.snapshots||[]).some(s=>s.id===comparisonId))compare(null,false);else{comparisonId=null;$('#dump-comparison').classList.add('hidden');}}
+          if(view==='graph')loadGraph();
+          if(comparisonId && view==='cpu'){if((state.memory_analysis.snapshots||[]).some(s=>s.id===comparisonId))compare(comparisonId,false);else{comparisonId=null;$('#dump-comparison').classList.add('hidden');}}
         }
-        if(pendingSnapshot && (state.memory_analysis.snapshots||[]).some(s=>s.id===pendingSnapshot)){$('#memory-baseline').value=String(pendingSnapshot);pendingSnapshot=null;}
-        ['#dump-edit','#snapshot-memory'].forEach(id=>$(id).disabled=!paused());
-        $('#bp-hardware').disabled=!paused();
-        renderHistory();decorateTables();
+        updateSnapshots();
+        $('#dump-edit').disabled=!paused();
+        renderBreakpoints();renderHistory();decorateTables();
         advanced.onState(next);
       }
       async function mount(){advanced.mount();wire();applySettings();const data=await call('preferences');if(data){shell.layout(data.appearance);settings=data.settings;recent=data.recent;launches=data.launches;if(!zoomTimer)applyZoom(settings.ui_zoom||100);applySettings();}showView(view,'restore');if(u.state())onState(u.state());}
@@ -612,7 +664,7 @@
         editRegisterValue:(name,value)=>call('edit_register',{name,value}),references:openReferences,editMemoryAt:(addr,kind)=>{if(!selection||addr<selection.addr||addr>=selection.addr+selection.size)chooseByte(addr);return editSelection(kind==='ascii'?'ascii':'hex');},
         pinChanged:pins=>saveSettings({pinned_registers:pins}),
         saveLaunch:async item=>{const name=await u.promptDialog({title:'Save launch profile',value:item.path.split('/').pop()});if(name && await call('save_launch',{...item,name})){u.openLaunch(item.path,item);toast('Launch profile saved.');}},
-        running:()=>{if(state)state={...state,process_state:'running'};shell.running();advanced.running();['#dump-edit','#snapshot-memory','#undo-edit','#compare-memory','#bp-hardware'].forEach(id=>$(id).disabled=true);$('#dump-selection').textContent='Last captured bytes — target running';infoRequest++;stackRequest++;comparisonRequest++;dumps.forEach(d=>d.request++);},
+        running:()=>{if(state)state={...state,process_state:'running'};shell.running();advanced.running();['#dump-edit','#memory-snapshots','#undo-edit','#bp-hardware'].forEach(id=>$(id).disabled=true);$('#dump-selection').textContent='Last captured bytes — target running';infoRequest++;stackRequest++;comparisonRequest++;dumps.forEach(d=>d.request++);},
         shortcut:name=>(keys()[name]||'').replace('Mod+','⌘')};
     }
   };

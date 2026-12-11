@@ -138,7 +138,7 @@
 .toolbar .tb { white-space: nowrap; flex-shrink: 0; }
 .view-toolbar, .trace-toolbar, .panel-head { overflow-x: auto; scrollbar-width: none; }
 @container (max-width: 1040px) {
-  .tb-step em, #menu-target, #disasm-status { display: none; }
+  .tb-step em, #menu-target { display: none; }
   .tb-search { min-width: 80px; }
   .tb-target { flex-shrink: 0; }
   .panel-head { gap: 4px; padding: 0 5px; white-space: nowrap; }

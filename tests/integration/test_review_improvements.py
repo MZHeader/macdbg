@@ -185,6 +185,29 @@ class ReviewRegressionTests(unittest.TestCase):
             result = agent.continue_to_exit()
             self.assertIn('model=MacReview,1 cpu=Local test CPU',result['console'])
 
+    def test_gui_snapshot_uses_metadata_for_inactive_memory_tabs(self):
+        from macdbg.core.state import Watch
+        e = Engine(None, [])
+        try:
+            e.dbg.create_target(self.fixture)
+            e.dbg.launch([])
+            pc = e.dbg.pc()
+            e.dbg.state.watches = [Watch(slot=2, addr=0x1234, length=16)]
+            with patch.object(e.dbg, 'read_memory', wraps=e.dbg.read_memory) as read:
+                snapshot = e._build_state()
+                self.assertFalse(any(call.args[0] == 0x1234 for call in read.call_args_list))
+            self.assertEqual(snapshot['saved_watches'], [{'slot':2,'addr':0x1234}])
+            self.assertEqual(snapshot['memory']['follow'], pc)
+            self.assertNotIn('rows', snapshot['memory'])
+            self.assertIn('breakpoint_details', snapshot)
+            e._c_analysis({'action':'tracer_config','depth':32})
+            self.assertEqual(e._trace_status()['scope'], 'wide')
+            with self.assertRaises(ValueError):
+                e._c_analysis({'action':'tracer_config','depth':-1})
+            self.assertEqual(e.tracer.caller_depth, 32)
+        finally:
+            e.shutdown()
+
     def test_gui_analysis_commands_and_navigation_preserve_pc(self):
         e = Engine(None,[])
         try:
@@ -192,10 +215,14 @@ class ReviewRegressionTests(unittest.TestCase):
             pc = e.dbg.pc()
             e._c_follow_disasm({'addr':pc+4})
             e._c_follow_disasm({'addr':pc+8})
-            e._c_navigate_history({'direction':'back'})
-            self.assertEqual(e._disasm_follow,pc+4)
-            e._c_navigate_history({'direction':'forward'})
-            self.assertEqual(e._disasm_follow,pc+8)
+            # The workspace owns Back/Forward. Replay its locations through
+            # the same stop-bound restore command used by the browser.
+            for token, center in enumerate((pc+4, pc+8)):
+                e._c_restore_view({'run_id': e.dbg.run.id, 'stop_id':e.dbg.process.GetStopID(),
+                                   'center':center, 'token':token})
+                self.assertEqual(e._disasm_follow, center)
+            e._c_snap_pc({})
+            self.assertIsNone(e._disasm_follow)
             self.assertEqual(e.dbg.pc(),pc)
             e._c_view_options({'memory_width':8})
             self.assertEqual(e._build_state()['memory']['width'],8)

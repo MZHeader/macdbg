@@ -66,7 +66,6 @@ body {
 .dim { color: var(--text-dim); }
 .hidden { display: none !important; }
 .analysis-strip { display:flex; align-items:center; gap:10px; min-height:30px; padding:0 10px; background:var(--bg-panel); border-bottom:1px solid var(--border); font-size:12px; }
-#stop-explanation { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .head-spacer { flex:1; }
 .pinned-regs { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); padding:4px 8px; border-bottom:1px solid var(--border); font-family:"SF Mono",Menlo,monospace; font-size:12px; }
 .regs { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); align-content:start; column-gap:12px; }
@@ -173,16 +172,6 @@ body.resizing, body.resizing * { -webkit-user-select: none !important; user-sele
 #bot { display: flex; flex: 1 1 38%; min-height: 60px; }
 .col-left  { flex: 2 1 0; min-width: 200px; }
 .col-right { flex: 1 1 0; min-width: 300px; display: flex; flex-direction: column; min-height: 0; }
-
-/* ---- resize splitters ---- */
-.splitter { flex: none; background: transparent; position: relative; z-index: 5; }
-.splitter::after { content: ""; position: absolute; background: var(--border); transition: background .12s; }
-.splitter:hover::after, .splitter.dragging::after { background: var(--accent); }
-.split-v { width: 6px; cursor: col-resize; }
-.split-v::after { top: 0; bottom: 0; left: 2px; width: 2px; }
-.split-h { height: 6px; cursor: row-resize; }
-.split-h::after { left: 0; right: 0; top: 2px; height: 2px; }
-#split-main::after { background: var(--border); }
 
 /* ---- panels ---- */
 .panel {
@@ -308,11 +297,7 @@ table.grid tr.rowsel td { background: var(--bg-sel); box-shadow: inset 3px 0 0 v
 .hrow:hover { background: #26282d; }
 .h-addr { color: var(--blue); flex: none; }
 .h-hex { color: #cfd2d6; flex: none; }
-.h-hex .foc { background: var(--note); color: #000; }
 .h-ascii { color: var(--annot); }
-.h-ascii .foc { background: var(--note); color: #000; }
-.watch-empty { padding: 14px; color: var(--text-dim); }
-.watch-empty button { margin-top: 8px; }
 
 /* ---- grids / tables ---- */
 .table-wrap { flex: 1; }

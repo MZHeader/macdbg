@@ -24,14 +24,20 @@
   const sessionToken = suppliedToken || sessionStorage.getItem('macdbg-token') || '';
 
   async function cmd(name, args) {
-    if (workspace && ['follow_disasm','snap_pc','navigate_history','search'].includes(name)) workspace.showView('cpu','jump');
+    if (['follow_disasm','snap_pc','search'].includes(name)) {
+      workspace.showView('cpu','jump');
+      if (name==='snap_pc') {
+        selDisasm=null;
+        previousLocation=null;
+      }
+    }
     try {
       const r = await fetch('/cmd', {
         method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Macdbg-Token': sessionToken },
         body: JSON.stringify({ name: name, args: args || {} })
       });
       const result = await r.json();
-      if (!result.ok) { appendConsole(result.error || 'Command failed', true); if (workspace) workspace.toast(result.error || 'Command failed'); }
+      if (!result.ok) { appendConsole(result.error || 'Command failed', true); workspace.toast(result.error || 'Command failed'); }
       return result;
     } catch (e) { appendConsole('Connection failed: ' + String(e), true); return { ok: false, error: String(e) }; }
   }
@@ -58,11 +64,8 @@
   const traceFilter = { FILE: true, NET: true, PROC: true };
   const cmdHistory = [];
   let histIdx = -1;
-  const startTime = Date.now();
   let consoleSequence = 0;
   let pinnedRegisters = ['pc','sp','lr','x16'];
-  try { pinnedRegisters = JSON.parse(localStorage.getItem('macdbg-pinned-registers')) || pinnedRegisters; } catch (_) {}
-
   // ===========================================================================
   //  SSE
   // ===========================================================================
@@ -111,15 +114,12 @@
     else if (st.disasm_center != null && (!lastState || st.disasm_center !== lastState.disasm_center)) selDisasm=st.disasm_center;
     else if (lastState && (lastState.stop_id !== st.stop_id || (lastState.disasm_center != null && st.disasm_center == null))) selDisasm=null;
     if (!st.pending_decision || lastState?.process_id !== st.process_id) pendingPrompt = null;
-    $('#pending-review').classList.toggle('hidden', !st.pending_decision);
     lastState = st;
-    const sameLocation = previousLocation === [st.run_id,st.stop_id,st.thread_id,st.disasm_center].join('/');
-    previousLocation = [st.run_id,st.stop_id,st.thread_id,st.disasm_center].join('/');
+    const key=[st.run_id,st.stop_id,st.thread_id,st.disasm_center].join('/');
+    const sameLocation=previousLocation===key;
+    previousLocation=key;
     renderDisasm(st, sameLocation);
     renderRegs(st);
-    if (!workspace) { renderHex($('#memory'), st.memory); renderHex($('#stack'), st.stack); }
-    for (let i = 1; i <= 3; i++) renderWatch(i, (st.watches || [])[i - 1]);
-    renderBreakpoints(st.breakpoints || []);
     renderCallstack(st.backtrace || []);
     renderThreads(st.threads || []);
     renderModules(st.modules || []);
@@ -128,40 +128,37 @@
     renderTraceStatus(st.trace_status);
     renderAnalysis(st);
 
-    // follow / status
-    const mem = st.memory;
-    $('#mem-follow-info').textContent = mem ? (hx(mem.follow) + (mem.search ? '  · ' + mem.search : '')) : '';
     const kind = st.process_state === 'stopped' ? 'paused' : (st.process_state || 'none');
-    setStatus(kind, st.pc, st.modules);
-    if (st.before_initializers) $('#st-msg').textContent = 'paused before initializers — configure defenses, then Continue';
-    if (kind === 'exited') $('#st-msg').textContent = 'process exited · code ' + st.exit_code + (workspace?.shortcut('restart') ? ' · '+workspace.shortcut('restart')+' to restart' : '');
+    setStatus(kind, st.modules);
+    $('#st-msg').textContent = window.MacdbgWorkspaceModel.stopSummary(st);
+    $('#st-msg').title = st.stop?.text || '';
     // Snapshots identify the live target, including after Open/Attach changes.
     const mt = $('#menu-target');
     if (st.modules && st.modules.length)
       mt.textContent = String(st.modules[0][0] || '').split('/').pop() || '—';
     setup.refresh();
-    if (workspace) workspace.onState(st);
+    workspace.onState(st);
   }
 
   function onRunning() {
     if (lastState) lastState={...lastState,process_state:'running',pending_decision:null};
     pendingPrompt = null;
-    $('#pending-review').classList.add('hidden');
-    workspace?.running();
-    $('#stop-explanation').textContent = 'Running — displayed registers are from the last stop';
+    workspace.running();
+    updateAlerts(lastState || {});
+    $('#st-msg').title = '';
     setup.refresh();
     refreshActivity();
-    setStatus('running', lastState?.pc, lastState?.modules);
+    setStatus('running',lastState?.modules);
   }
   function onMeta(m) { $('#menu-target').textContent = m.target ? m.target.split('/').pop() : (m.attach ? 'pid ' + m.attach : '—'); }
 
-  function setStatus(kind, pc, modules) {
+  function setStatus(kind, modules) {
     const pill = $('#state-pill'), bar = $('.statusbar'), msg = $('#st-msg');
     pill.className = 'pill pill-' + kind;
     bar.className = 'statusbar s-' + kind;
     pill.textContent = { none: 'No process', paused: 'Paused', running: 'Running', exited: 'Exited', crashed: 'Crashed', detached: 'Detached' }[kind] || kind;
-    msg.textContent = { none: 'no process — open a target or attach', paused: 'paused', running: 'running…', exited: 'process exited' }[kind] || kind;
-    $('#st-addr').textContent = pc ? 'PC ' + hx(pc) : '';
+    msg.textContent = { none: 'no process — open a target or attach', paused: 'paused', running: 'Showing the last stop', exited: 'process exited' }[kind] || kind;
+
     const triple = (modules && modules[0] && modules[0][3]) || '';
     $('#st-triple').textContent = triple;
     const pending = lastState && lastState.pending_decision;
@@ -203,9 +200,6 @@
     let target = st.disasm_center != null ? el.querySelector(`.drow[data-addr="${st.disasm_center}"]`) : null;
     if (!target) target = el.querySelector('.drow.is-pc');
     if (target && !keepScroll) target.scrollIntoView({ block: 'center' });
-    $('#disasm-status').textContent = st.disasm_center != null
-      ? 'browsing ' + hx(st.disasm_center) + (workspace?.shortcut('snap_pc') ? ' · '+workspace.shortcut('snap_pc')+' to snap to PC' : '')
-      : (selDisasm != null ? 'selected ' + hx(selDisasm) : '');
   }
 
   // ---- registers + flags ---------------------------------------------------
@@ -260,76 +254,11 @@
     }).join('');
   }
 
-  // ---- hex views -----------------------------------------------------------
-  function hexSpans(row, width, focus) {
-    let out = '';
-    const h = row.hex || '';
-    for (let j = 0; j < width; j++) {
-      const tok = h.substr(j * 3, 2);
-      const sep = j < width - 1 ? ' ' : '';
-      const a = row.addr + j;
-      if (focus && tok.trim() && a >= focus.addr && a < focus.addr + focus.len) out += `<span class="foc">${tok}</span>` + sep;
-      else out += tok + sep;
-    }
-    return out;
-  }
-  function asciiSpans(row, focus) {
-    let out = '';
-    const s = row.ascii || '';
-    for (let j = 0; j < s.length; j++) {
-      const a = row.addr + j, c = esc(s[j]);
-      out += (focus && a >= focus.addr && a < focus.addr + focus.len) ? `<span class="foc">${c}</span>` : c;
-    }
-    return out;
-  }
-  function renderHex(el, block, header) {
-    if (!block) { el.innerHTML = '<div class="empty-note">no data</div>'; return; }
-    let html = header ? `<div class="hrow"><span class="dim">${esc(header)}</span></div>` : '';
-    for (const row of block.rows || []) {
-      html += `<div class="hrow" data-addr="${row.addr}" data-hex="${esc(row.hex)}" data-ascii="${esc(row.ascii)}">`
-        + `<span class="h-addr">${hx(row.addr)}</span>`
-        + `<span class="h-hex">${hexSpans(row, block.width, block.focus)}</span>`
-        + `<span class="h-ascii">${asciiSpans(row, block.focus)}</span></div>`;
-    }
-    el.innerHTML = html;
-    // Center the focused address in the pane, the way disasm snaps to PC — so
-    // following a value actually reveals it instead of just highlighting a row
-    // that's scrolled off. Skip hidden panes (bogus geometry when display:none).
-    if (block.focus && el.offsetParent !== null) {
-      const target = Array.from(el.querySelectorAll('.hrow')).find(r => {
-        const a = +r.dataset.addr;
-        return r.dataset.addr != null && block.focus.addr >= a && block.focus.addr < a + block.width;
-      });
-      if (target) {
-        const cr = el.getBoundingClientRect(), rr = target.getBoundingClientRect();
-        el.scrollTop += (rr.top - cr.top + rr.height / 2) / (workspace?.scale() || 1) - el.clientHeight / 2;
-      }
-    }
-  }
-  function renderWatch(slot, w) {
-    const el = $('#watch' + slot);
-    if (!w) {
-      el.innerHTML = `<div class="watch-empty">Watch ${slot} is empty.<br>`
-        + `<button class="btn" data-watchpin="${slot}">Pin an address…</button></div>`;
-      return;
-    }
-    const hdr = `Watch ${slot} @ ${hx(w.addr)} (${w.len}B)${w.label ? ' — ' + w.label : ''}`;
-    renderHex(el, w, hdr);
-  }
-
   // ---- tables --------------------------------------------------------------
   function tbl(id, head, body, empty) {
     const t = $('#' + id);
     if (!body) { t.innerHTML = `<tr><td class="empty-note">${esc(empty || 'nothing')}</td></tr>`; return; }
     t.innerHTML = `<thead><tr>${head.map(h => `<th>${esc(h)}</th>`).join('')}</tr></thead><tbody>${body}</tbody>`;
-  }
-  function renderBreakpoints(rows) {
-    tbl('bp-table', ['#', 'address', 'symbol', 'cmds', 'condition', 'en'],
-      rows.map(r => `<tr data-bpid="${r[0]}" data-addr="${esc(r[1])}"><td>${r[0]}</td>`
-        + `<td class="c-addr">${esc(r[1])}</td><td class="c-sym">${esc(r[2])}</td>`
-        + `<td class="c-cmds">${r[3] || ''}</td><td class="c-cond">${esc(r[4])}</td>`
-        + `<td class="${r[5] ? 'c-en-on' : 'c-en-off'}">${r[5] ? '✓' : '×'}</td></tr>`).join(''),
-      'No breakpoints. Use the instruction gutter to add one.');
   }
   async function inspectContext(tid, frame=0) {
     const value=await cmdSync('inspect_context',{tid,frame,stop_id:lastState.stop_id,run_id:lastState.run_id});
@@ -378,8 +307,7 @@
     $('#tracer-state').textContent = ts.on ? 'Stop trace' : 'Start trace';
     $('#tb-tracer').setAttribute('aria-pressed',String(ts.on));
     $('#tb-tracer').classList.toggle('active', !!ts.on);
-    $('#scope-label').textContent = ts.scope || '';
-    $('#trace-info').textContent = `API events ${ts.on ? 'ON' : 'off'} · ${ts.scope} · returns ${ts.config?.returns ? 'on' : 'off'}`;
+    $('#trace-info').textContent = `API events ${ts.on ? 'ON' : 'off'} · caller filter ${ts.scope} · returns ${ts.config?.returns ? 'on' : 'off'}`;
   }
   function addTrace(m) {
     if (traceEpoch !== m.epoch) { traceRows = []; traceBytes = 0; traceEpoch = m.epoch; }
@@ -661,8 +589,7 @@
   function selectDisasm(addr) {
     selDisasm = addr;
     $$('#disasm .drow').forEach(r => r.classList.toggle('sel', +r.dataset.addr === addr));
-    $('#disasm-status').textContent = addr==null ? '' : 'Selected '+hx(addr);
-    if (workspace && addr!=null) workspace.selected(addr);
+    if (addr!=null) workspace.selected(addr);
   }
   function opAddr(rowEl, fallback) {
     const ops = rowEl.dataset.ops || '';
@@ -710,9 +637,9 @@
       + '<label><input type="checkbox" id="launch-inherit"/> Inherit debugger environment (may include secrets)</label>'
       + '<label>Additional variables for this launch only<textarea id="launch-env" class="m-input" placeholder="NAME=value, one per line"></textarea></label>'
       + '<p class="m-hint" id="launch-names"></p><p class="m-hint">These controls do not isolate files or network traffic. Profiles omit variable values. Arguments and captured output are recorded.</p></details>'
-      + '<label>First stop<select class="m-input" id="launch-stop"><option value="loader">Before initializers</option><option value="entry">Main entry point</option></select></label>'
+      + '<label>First stop<select class="m-input" id="launch-stop"><option value="loader">Loader (early startup)</option><option value="entry">Program entry</option></select></label>'
       + '<label>Launch profile<select class="m-input" id="launch-profile"><option value="manual">Manual settings</option><option value="intercept">Defeat ptrace and prompt on execution</option></select></label>'
-      + '<p class="m-hint">Before initializers lets you arm early hooks before startup code runs. Main entry runs initializers first. Analysis cloak and automatic clocks require the main entry stop.</p></div>';
+      + '<p class="m-hint">Loader pauses before initializers. Program entry runs initializers first and pauses at the executable’s entry point.</p></div>';
     const foot = el('div', 'm-foot');
     const cancel = el('button', 'btn', 'Cancel'); cancel.onclick = closeModal;
     const values = () => ({path,cwd:$('#launch-cwd').value,inherit:$('#launch-inherit').checked,environment:$('#launch-env').value,args_text:$('#launch-args').value,stop_at:$('#launch-stop').value,profile:$('#launch-profile').value,setup:selectedSetup});
@@ -724,12 +651,12 @@
     const launch = el('button', 'btn primary', 'Launch');
     launch.onclick = () => {
       const args = values();
-      if(args.stop_at==='loader' && args.setup.includes('all_anti')) {workspace.toast('Choose main entry or remove the visibility preset.');return;}
+      if(args.stop_at==='loader' && args.setup.includes('all_anti')) {workspace.toast('Choose Program entry or remove the visibility preset.');return;}
       nextSetup=[];
       closeModal(); cmd('open_target', args);
     };
     const save = el('button','btn','Save profile');
-    save.onclick = () => workspace && workspace.saveLaunch(values());
+    save.onclick = () => workspace.saveLaunch(values());
     foot.append(cancel, configure, save, launch); modal.appendChild(foot);
     openModal(modal, e => { if (e.key === 'Escape') closeModal(); });
     $('#launch-cwd').value=preset?.cwd||'';
@@ -755,10 +682,10 @@
   function wireChrome() {
     $$('.tb[data-act]').forEach(b => b.onclick = () => doAct(b.dataset.act));
 
-    $$('#mem-tabs .tab').forEach(t => t.onclick = () => selectMemTab(t.dataset.memtab));
+    $$('#mem-tabs .tab').forEach(t => t.onclick = () => workspace.selectDump(Number(t.dataset.memtab),true));
     $$('[data-bottab]').forEach(t => t.onclick = () => {
       if (t.dataset.bottab === 'references') workspace.references();
-      else selectBottomTab(t.dataset.bottab);
+      else workspace.showView(t.dataset.bottab);
     });
 
     // goto (browse disasm) — numeric => follow_disasm, else lldb symbol lookup
@@ -789,11 +716,6 @@
       if (result) { $('#trace-window').textContent = 'Saved: ' + result.path; $('#trace-window').title = result.path; }
     };
 
-    // watch pin buttons (delegated)
-    document.addEventListener('click', e => {
-      const p = e.target.closest('[data-watchpin]');
-      if (p) pinWatch(+p.dataset.watchpin);
-    });
     // flag flips (delegated)
     $('#flags').addEventListener('click', e => {
       const f = e.target.closest('.flagbit');
@@ -803,7 +725,6 @@
     wireConsole();
     wireContextMenus();
     wireRowActivate();
-    wireSplitters();
     wirePaneFocus();
 
   }
@@ -820,39 +741,20 @@
     });
   }
 
-  function selectBottomTab(name) {
-    if (workspace) return workspace.showView(name);
-    $$('.tabbody > [id^="tb-"]').forEach(panel => panel.classList.toggle('hidden', panel.id !== 'tb-' + name));
-  }
+  function followMem(addr) { return workspace.followMemory(addr); }
+  function followDump(slot, addr) { return workspace.followMemory(addr, slot); }
 
-  function selectMemTab(which) {
-    if (workspace) return workspace.selectDump(which,true);
-    $$('#mem-tabs .tab').forEach(x => x.classList.toggle('active', x.dataset.memtab === which));
-    ['memory', 'stack', 'watch1', 'watch2', 'watch3'].forEach(p => $('#' + p).classList.toggle('hidden', p !== which));
-    $('#mem-addrbar').classList.toggle('hidden', which !== 'memory');
-  }
-  // Follow an address in the memory view AND surface it: switch to the Memory
-  // sub-tab so the update isn't lost behind the Stack / Watch panes.
-  function followMem(addr) {
-    if (workspace) return workspace.followMemory(addr);
-    selectMemTab('memory');
-    return cmd('follow_mem', { addr: addr });
-  }
-
-  function followDump(slot,addr) { if (workspace) return workspace.followMemory(addr,slot); return cmd('watch_set',{slot,addr,len:32}); }
-
-  // double-click a disasm line toggles a breakpoint; a table pc row follows it
   function wireRowActivate() {
     $('#disasm').addEventListener('click', e => {
       const row = e.target.closest('.drow'); if (!row) return;
       if (e.target.closest('.bp-gutter')) { if (e.detail < 2) cmd('toggle_bp',{addr:+row.dataset.addr}); return; }
       if (!window.getSelection().isCollapsed) return;   // don't steal a text drag-select
       selectDisasm(+row.dataset.addr);
-      if (workspace && e.target.closest('.operand-link')) workspace.operand(e.target.closest('.operand-link'));
+      if (e.target.closest('.operand-link')) workspace.operand(e.target.closest('.operand-link'));
       $('#disasm').focus();
     });
     $('#disasm').addEventListener('dblclick', e => {
-      const row = e.target.closest('.drow'); if (row && !e.target.closest('.bp-gutter')) { selectDisasm(+row.dataset.addr); if (workspace && e.target.closest('.operand-link')) { workspace.operand(e.target.closest('.operand-link')); workspace.followOperand(); } }
+      const row = e.target.closest('.drow'); if (row && !e.target.closest('.bp-gutter')) { selectDisasm(+row.dataset.addr); if (e.target.closest('.operand-link')) { workspace.operand(e.target.closest('.operand-link')); workspace.followOperand(); } }
     });
     ['#cs-table', '#th-table', '#mod-table'].forEach(sel => {
       $(sel).addEventListener('dblclick', e => {
@@ -860,20 +762,9 @@
       });
     });
     ['#regs','#pinned-regs'].forEach(id => $(id).addEventListener('dblclick', e => { const row=e.target.closest('.rrow'); if (row) editReg(row.dataset.reg,row.dataset.val); }));
-    $('#bp-table').addEventListener('dblclick', e => {
-      if (workspace) return;
-      const tr = e.target.closest('tr'); if (tr && tr.dataset.addr) cmd('follow_disasm', { addr: tr.dataset.addr });
-    });
     $('#str-table').addEventListener('dblclick', e => {
       const tr = e.target.closest('tr'); if (tr && tr.dataset.addr) followMem(tr.dataset.addr);
     });
-  }
-
-  async function pinWatch(slot) {
-    const addr = await promptDialog({ title: 'Pin Watch ' + slot, placeholder: 'address / expression' });
-    if (addr === null || !addr.trim()) return;
-    const label = await promptDialog({ title: 'Watch ' + slot + ' label (optional)', placeholder: 'label' });
-    cmd('watch_set', { slot: slot, addr: addr.trim(), len: 32, label: label || '' });
   }
 
   // ---- console input: history + Tab completion -----------------------------
@@ -921,7 +812,7 @@
   function showCtx(x, y, items, header) {
     let html = header ? `<div class="cx-header">${esc(header)}</div>` : '';
     items.forEach((it, i) => {
-      if (workspace && it.action) it.key=workspace.shortcut(it.action).replace('Mod+','⌘');
+      if (it.action) it.key=workspace.shortcut(it.action).replace('Mod+','⌘');
       if (it.sep) html += '<div class="cx-sep"></div>';
       else if (it.section) html += `<div class="cx-section">${esc(it.section)}</div>`;
       else html += `<div class="cx-item${it.danger ? ' danger' : ''}" data-i="${i}">`
@@ -930,7 +821,7 @@
     ctx.innerHTML = html;
     ctx.classList.remove('hidden');
     const w = ctx.offsetWidth, h = ctx.offsetHeight;
-    const scale = workspace?.scale() || 1;
+    const scale = workspace.scale();
     ctx.style.left = Math.max(0, Math.min(x/scale, window.innerWidth/scale - w - 6)) + 'px';
     ctx.style.top = Math.max(0, Math.min(y/scale, window.innerHeight/scale - h - 6)) + 'px';
     ctx.querySelectorAll('.cx-item').forEach(el => el.onclick = () => {
@@ -951,8 +842,8 @@
       selectDisasm(addr);
       return [
         { label: 'Follow operand in Disassembly', fn: () => cmd('follow_disasm', { addr: oa }) },
-        { label: 'Find references to selection', action:'references', fn: () => workspace && workspace.references(addr) },
-        { label: 'Graph this function', action:'graph', fn: () => workspace && workspace.showView('graph') },
+        { label: 'Find references to selection', action:'references', fn: () => workspace.references(addr) },
+        { label: 'Graph this function', action:'graph', fn: () => workspace.showView('graph') },
         { label: 'Follow operand in Memory', fn: () => followMem(oa) },
         { sep: 1 },
         { label: 'Toggle breakpoint here', action: 'toggle_bp', fn: () => cmd('toggle_bp', { addr: addr }) },
@@ -971,9 +862,9 @@
         { label: 'Add / edit comment…', action: 'comment', fn: () => editComment(addr) },
         { label: 'Copy address', fn: () => copy(hx(addr)) },
         { sep: 1 },
-        { label: 'Follow in Dump 2', fn: () => followDump(1, addr) },
-        { label: 'Follow in Dump 3', fn: () => followDump(2, addr) },
-        { label: 'Follow in Dump 4', fn: () => followDump(3, addr) }
+        { label: 'Follow in Memory 2', fn: () => followDump(1, addr) },
+        { label: 'Follow in Memory 3', fn: () => followDump(2, addr) },
+        { label: 'Follow in Memory 4', fn: () => followDump(3, addr) }
       ];
     });
 
@@ -987,7 +878,8 @@
         { sep: 1 },
         { label: pinnedRegisters.includes(name) ? 'Unpin register' : 'Pin register', fn: () => {
           pinnedRegisters = pinnedRegisters.includes(name) ? pinnedRegisters.filter(n => n !== name) : [...pinnedRegisters, name];
-          if (workspace) workspace.pinChanged(pinnedRegisters); else localStorage.setItem('macdbg-pinned-registers', JSON.stringify(pinnedRegisters)); renderRegs(lastState);
+          workspace.pinChanged(pinnedRegisters);
+          renderRegs(lastState);
         } },
         { label: 'Edit value…', fn: () => editReg(name, val) },
         { label: 'Copy value', fn: () => copy(val) }
@@ -1001,9 +893,9 @@
       }
       items.push(
         { sep: 1 },
-        { label: 'Follow value in Dump 2', fn: () => followDump(1, val) },
-        { label: 'Follow value in Dump 3', fn: () => followDump(2, val) },
-        { label: 'Follow value in Dump 4', fn: () => followDump(3, val) }
+        { label: 'Follow value in Memory 2', fn: () => followDump(1, val) },
+        { label: 'Follow value in Memory 3', fn: () => followDump(2, val) },
+        { label: 'Follow value in Memory 4', fn: () => followDump(3, val) }
       );
       return items;
     };
@@ -1011,42 +903,33 @@
 
     const hexMenu = e => {
       const row = e.target.closest('.hrow'); if (!row || !row.dataset.addr) return [];
-      const addr = +row.dataset.addr, qw = parseQword(row.dataset.hex);
+      const addr = Number(e.target.closest('[data-byte]')?.dataset.byte ?? row.dataset.addr);
+      const qw = parseQword(row.dataset.hex);
       const items = [
         { label: 'Follow in Disassembly', fn: () => cmd('follow_disasm', { addr: addr }) }
       ];
       if (qw) items.push({ label: 'Follow pointer here (' + qw + ')', fn: () => followMem(qw) });
       items.push(
-        { label: 'Edit bytes here…', fn: () => editMem(row, addr, 'hex') },
-        { label: 'Edit ASCII here…', fn: () => editMem(row, addr, 'ascii') },
+        { label: 'Edit bytes here…', fn: () => workspace.editMemoryAt(addr, 'hex') },
+        { label: 'Edit ASCII here…', fn: () => workspace.editMemoryAt(addr, 'ascii') },
         { sep: 1 },
-        { label: 'Set watchpoint on this address…', fn: () => setWatchAt(addr) },
-        { label: 'Follow in Dump 2', fn: () => followDump(1, addr) },
-        { label: 'Follow in Dump 3', fn: () => followDump(2, addr) },
-        { label: 'Follow in Dump 4', fn: () => followDump(3, addr) },
+        { label: 'Set watchpoint on this address…', fn: () => workspace.editWatchpoint({addr,size:8,access:'write',enabled:true,condition:''}) },
+        { label: 'Follow in Memory 2', fn: () => followDump(1, addr) },
+        { label: 'Follow in Memory 3', fn: () => followDump(2, addr) },
+        { label: 'Follow in Memory 4', fn: () => followDump(3, addr) },
         { sep: 1 },
         { label: 'Copy address', fn: () => copy(hx(addr)) },
         { label: 'Copy row (hex)', fn: () => copy(row.dataset.hex) }
       );
       return items;
     };
-    on('#memory', hexMenu); on('#stack', hexMenu);
-    ['#watch1', '#watch2', '#watch3'].forEach(sel => $(sel).addEventListener('contextmenu', e => {
-      e.preventDefault();
-      const slot = +$(sel).dataset.slot;
-      let items = hexMenu(e); if (!items.length) items = [];
-      items.push({ sep: 1 }, { label: 'Change watch ' + slot + ' length…', fn: () => changeWatchLen(slot) },
-        { label: 'Clear watch ' + slot, danger: true, fn: () => cmd('watch_clear', { slot: slot }) });
-      showCtx(e.clientX, e.clientY, items);
-    }));
-
+    on('#memory', hexMenu);
     on('#bp-table', e => {
       const tr = e.target.closest('tr'); if (!tr || !tr.dataset.bpid) return [];
       const id = +tr.dataset.bpid;
       return [
         { label: 'Toggle enabled', fn: () => cmd('bp_enable', { id: id }) },
-        { label: 'Set condition…', fn: () => editCondition(id) },
-        { label: 'Edit commands…', fn: () => editBpCommands(id) },
+        { label: 'Edit breakpoint…', fn: () => workspace.editBreakpoint(lastState.breakpoint_details.rows.find(bp => bp.id === id)) },
         { sep: 1 },
         { label: 'Follow in Disassembly', fn: () => cmd('follow_disasm', { addr: tr.dataset.addr }) },
         { label: 'Delete breakpoint', danger: true, fn: () => cmd('bp_delete', { id: id }) }
@@ -1071,12 +954,12 @@
     });
     on('#str-table', e => {
       const tr = e.target.closest('tr'); if (!tr) return [
-        { label: 'Rescan heap/stack for strings', fn: () => cmd('scan_strings') }];
+        { label: 'Search process strings', fn: () => $('#strings-rescan').click() }];
       return [{ label: 'Follow in Memory', fn: () => followMem(tr.dataset.addr) },
       { label: 'Follow in Disassembly', fn: () => cmd('follow_disasm', { addr: tr.dataset.addr }) },
       { label: 'Copy address', fn: () => copy(tr.dataset.addr) },
       { label: 'Copy string', fn: () => copy(tr.dataset.str) },
-      { sep: 1 }, { label: 'Rescan heap/stack for strings', fn: () => cmd('scan_strings') }];
+      { sep: 1 }, { label: 'Search process strings', fn: () => $('#strings-rescan').click() }];
     });
     on('#patch-table', e => {
       const tr = e.target.closest('tr'); if (!tr || !tr.dataset.addr) return [];
@@ -1121,85 +1004,7 @@
   }
   async function editReg(name, val) {
     const v = await promptDialog({ title: 'Set ' + name, value: val, placeholder: 'new value (0x… or decimal)' });
-    if (v !== null && v.trim()) { if (workspace) workspace.editRegisterValue(name,v.trim()); else cmd('write_reg', { name: name, value: v.trim() }); }
-  }
-  // Map a hex-view pane back to its state block (memory / stack / watchN).
-  function blockForPane(id) {
-    if (!lastState) return null;
-    if (id === 'memory') return lastState.memory;
-    if (id === 'stack') return lastState.stack;
-    const m = /^watch(\d)$/.exec(id || '');
-    return m ? (lastState.watches || [])[+m[1] - 1] : null;
-  }
-  // Collect the bytes in [start, start+len) from a rendered block's rows,
-  // returning both a hex string and its ASCII rendering for dialog prefill.
-  function bytesInRange(block, start, len) {
-    const out = [];
-    for (const r of (block && block.rows) || []) {
-      const toks = (r.hex || '').trim().split(/\s+/);
-      for (let j = 0; j < toks.length; j++) {
-        const a = r.addr + j;
-        if (a >= start && a < start + len && /^[0-9a-fA-F]{2}$/.test(toks[j]))
-          out.push([a, parseInt(toks[j], 16)]);
-      }
-    }
-    out.sort((x, y) => x[0] - y[0]);
-    return {
-      hex: out.map(o => o[1].toString(16).padStart(2, '0')).join(' '),
-      ascii: out.map(o => (o[1] >= 32 && o[1] < 127) ? String.fromCharCode(o[1]) : '.').join('')
-    };
-  }
-  // Edit memory from a hex-view row. If a multi-byte region is highlighted
-  // (the focus span, e.g. a search hit), edit exactly that; otherwise default
-  // to two lines from the clicked row. Prefill with the range's current bytes.
-  function editMem(row, clickedAddr, kind) {
-    if (workspace) return workspace.editMemoryAt(clickedAddr,kind);
-    const pane = row.closest('.hexview');
-    const block = pane ? blockForPane(pane.id) : null;
-    const width = (block && block.width) || 16;
-    let start, len;
-    if (block && block.focus && block.focus.len > 1) {
-      start = block.focus.addr; len = block.focus.len;
-    } else {
-      start = clickedAddr; len = width * 2;
-    }
-    const cur = bytesInRange(block, start, len);
-    if (kind === 'hex') editBytes(start, cur.hex); else editAscii(start, cur.ascii);
-  }
-  async function editBytes(addr, cur) {
-    const v = await promptDialog({ title: 'Write bytes @ ' + hx(addr), value: (cur || '').trim(), placeholder: '90 90  or  0x9090' });
-    if (v !== null && v.trim()) cmd('write_mem', { addr: addr, bytes: v.trim() });
-  }
-  async function editAscii(addr, cur) {
-    const v = await promptDialog({ title: 'Write ASCII @ ' + hx(addr),
-      value: cur || '',
-      placeholder: 'text — written as raw bytes from here',
-      hint: 'A dot (.) marks a non-printable byte. Overwrites byte-for-byte (UTF-8), not null-terminated.' });
-    if (v === null || v === '') return;
-    // encode the typed text to bytes and reuse the hex write path
-    const bytes = new TextEncoder().encode(v);
-    if (!bytes.length) return;
-    const hexStr = Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join(' ');
-    cmd('write_mem', { addr: addr, bytes: hexStr });
-  }
-  async function setWatchAt(addr) {
-    if (workspace) return workspace.editWatchpoint({addr:addr,size:8,access:'write',enabled:true,condition:''});
-    const s = await promptDialog({ title: 'Set watchpoint', value: hx(addr), placeholder: 'address', hint: 'Runs `watchpoint set expression`.' });
-    if (s !== null && s.trim()) cmd('run_cmd', { cmd: 'watchpoint set expression -- ' + s.trim() });
-  }
-  async function changeWatchLen(slot) {
-    const w = (lastState && lastState.watches || [])[slot - 1];
-    if (!w) return;
-    const v = await promptDialog({ title: 'Watch ' + slot + ' length', value: String(w.len), placeholder: 'bytes' });
-    if (v !== null && v.trim()) cmd('watch_set', { slot: slot, addr: w.addr, len: +v.trim() || 32, label: w.label || '' });
-  }
-  async function editCondition(id) {
-    const v = await promptDialog({ title: 'Breakpoint #' + id + ' condition', placeholder: 'e.g. $x0 == 0  (empty to clear)' });
-    if (v !== null) cmd('bp_condition', { id: id, cond: v });
-  }
-  async function editBpCommands(id) {
-    const v = await promptDialog({ title: 'Breakpoint #' + id + ' commands', multiline: true, placeholder: 'one lldb command per line', hint: 'Runs each line when the breakpoint hits.' });
-    if (v !== null) cmd('bp_commands', { id: id, commands: v.split('\n').map(s => s).filter(s => s.trim().length) });
+    if (v !== null && v.trim()) workspace.editRegisterValue(name,v.trim());
   }
 
   // ===========================================================================
@@ -1390,7 +1195,6 @@
   }
 
   // ---- command palette -----------------------------------------------------
-  function openPalette() { if (workspace) return workspace.openActions(); return openLLDBPalette(); }
   function openLLDBPalette() {
     const m = el('div', 'modal');
     m.innerHTML = '<div class="m-head">Command Palette <span class="m-sub">lldb — Enter to run</span></div>';
@@ -1419,46 +1223,20 @@
   }
 
   // ===========================================================================
-  //  resizable splitters
-  // ===========================================================================
-  function wireSplitters() {
-    $$('.splitter').forEach(sp => {
-      const horiz = sp.classList.contains('split-v');   // vertical bar → drag on X
-      sp.addEventListener('mousedown', e => {
-        const prev = sp.previousElementSibling; if (!prev) return;
-        e.preventDefault();
-        const rect = prev.getBoundingClientRect();
-        const start = horiz ? e.clientX : e.clientY;
-        const startSize = horiz ? rect.width : rect.height;
-        sp.classList.add('dragging'); document.body.classList.add('resizing');
-        const mv = ev => {
-          const d = (horiz ? ev.clientX : ev.clientY) - start;
-          prev.style.flex = '0 0 ' + Math.max(60, startSize + d) + 'px';
-        };
-        const up = () => {
-          document.removeEventListener('mousemove', mv); document.removeEventListener('mouseup', up);
-          sp.classList.remove('dragging'); document.body.classList.remove('resizing');
-        };
-        document.addEventListener('mousemove', mv); document.addEventListener('mouseup', up);
-      });
-    });
-  }
-
-  // ===========================================================================
   //  ui action relay (native menu → dialog)
   // ===========================================================================
   function handleUiAction(action, message = {}) {
-    if (workspace && action === 'zoom') return workspace.zoomBy(message.step);
-    if (workspace && action === 'view') return workspace.showView(message.view);
+    if (action === 'zoom') return workspace.zoomBy(message.step);
+    if (action === 'view') return workspace.showView(message.view);
     if (action === 'return_pc') return cmd('snap_pc');
-    if (workspace && action === 'toggle_sidebar') return $('#sidebar-toggle').click();
-    if (workspace && action === 'focus_view') return $('#focus-view').click();
+    if (action === 'toggle_sidebar') return $('#sidebar-toggle').click();
+    if (action === 'focus_view') return $('#focus-view').click();
     if (action === 'fork_setup') return setup.open({section:'Processes'});
     if (action === 'lldb_palette') return openLLDBPalette();
     if (action === 'launch') return openLaunch(message.path);
     if (action === 'open') return chooseTarget();
-    ({ attach: openAttach, defenses: openDefenses, palette: openPalette, find: findInMemory,
-      goto: focusGoto, trace_filter: () => selectBottomTab('trace') }[action] || (() => { }))();
+    ({ attach: openAttach, defenses: openDefenses, palette: () => workspace.openActions(), find: findInMemory,
+      goto: focusGoto, trace_filter: () => workspace.showView('trace') }[action] || (() => { }))();
   }
 
   // ===========================================================================
@@ -1473,7 +1251,7 @@
     // Keep zoom available in dialogs and inline editors as well as CPU panes.
     window.addEventListener('keydown', e => {
       const step = window.MacdbgWorkspaceModel.zoomShortcut(e);
-      if (!workspace || step === null) return;
+      if (step === null) return;
       e.preventDefault();
       e.stopPropagation();
       closeCtx();
@@ -1482,24 +1260,15 @@
     document.addEventListener('keydown', e => {
       // ⌘/Ctrl+C copies the current text selection (the native Edit menu is off)
       if ((e.metaKey || e.ctrlKey) && (e.key === 'c' || e.key === 'C')) {
-        if (workspace && e.target.closest('#memory') && workspace.copySelection()) {e.preventDefault();return;}
+        if (e.target.closest('#memory') && workspace.copySelection()) {e.preventDefault();return;}
         const sel = window.getSelection ? String(window.getSelection()) : '';
         if (sel) copy(sel);
         return;
       }
       if (modalKeyHandler) { modalKeyHandler(e); return; }
       if (e.key === 'Escape') { if (closeTopLayer()) { e.preventDefault(); return; } }
-      if (workspace?.handleKey(e)) e.preventDefault();
+      if (workspace.handleKey(e)) e.preventDefault();
     });
-  }
-
-  // ---- clock ---------------------------------------------------------------
-  function tick() {
-    const s = Math.floor((Date.now() - startTime) / 1000);
-    const h = String(Math.floor(s / 3600)).padStart(2, '0');
-    const m = String(Math.floor(s / 60) % 60).padStart(2, '0');
-    const sec = String(s % 60).padStart(2, '0');
-    $('#st-time').textContent = `${h}:${m}:${sec}`;
   }
 
   // ---- analysis workspace --------------------------------------------------
@@ -1513,24 +1282,25 @@
     openModal(m,e => { if (e.key === 'Escape') closeModal(); });
     return {m,body,foot};
   }
+  function updateAlerts(st) {
+    const loader = st.process_state === 'stopped' && st.before_initializers;
+    const warning=(st.restart_warnings||[]).join(' ') || (st.simulation?'Network simulation active':'');
+    $('.analysis-strip').classList.toggle('hidden', !loader && !warning && !st.pending_decision);
+    $('#loader-hint').classList.toggle('hidden', !loader);
+    $('#continue-entry').classList.toggle('hidden', !loader);
+    $('#pending-review').classList.toggle('hidden', !st.pending_decision);
+    $('#run-warning').textContent=warning;
+    $('#run-warning').title=warning;
+  }
   function renderAnalysis(st) {
-    $('#context-label').textContent=st.thread_id?'TID '+st.thread_id+' · '+(st.frame_index?'Inspecting #'+st.frame_index+' · live PC '+hx(st.pc):'Live #0'):'';
+    updateAlerts(st);
+    $('#context-label').textContent=st.frame_index?'Inspecting frame '+st.frame_index:'';
     $('#context-live').classList.toggle('hidden',!st.frame_index);
     $('#context-live').onclick=()=>inspectContext(st.thread_id);
     $('#activity-export').disabled=!st.run_id;
     $('#notes-open').disabled=!st.run_id;
     const coverage=st.scan||{};
     $('#scan-coverage').textContent=coverage.reason?'Last scan · PID '+coverage.pid+' · stop '+coverage.stop_id+' · '+coverage.bytes_scanned.toLocaleString()+' bytes · '+coverage.reason+' · '+coverage.skipped_regions+' skipped · '+coverage.read_errors+' errors':'';
-    const warning=(st.restart_warnings||[]).join(' ');
-    $('#run-warning').textContent=warning||(st.simulation?'Network simulation active':'');
-    $('#run-warning').title=warning;
-    $('#strings-rescan').onclick=()=>cmd('scan_strings',{encoding:$('#string-encoding').value});
-    $('#stop-explanation').textContent = st.stop ? st.stop.text.replace(/^\[stop\] /,'')
-      : st.process_state === 'running' ? 'Running' : st.process_state === 'exited' ? 'Exited · code '+st.exit_code : 'No stopped process';
-    if (st.before_initializers) $('#stop-explanation').textContent = 'Before initializers — arm startup defenses or queue entry defenses';
-    else if (st.at_entry) $('#stop-explanation').textContent = 'Main entry · ' + hx(st.pc) + ' · ready to configure or continue';
-    else if (st.stop && st.stop.thread_id) $('#stop-explanation').textContent += ' · thread ' + st.stop.thread_id;
-    $('#continue-entry').classList.toggle('hidden', !st.before_initializers);
     $('#defense-summary').textContent = st.has_process && !['detached','exited'].includes(st.process_state)
       ? 'Analysis Setup · '+window.MacdbgSetup.readiness(st) : 'Analysis Setup';
     refreshActivity();
@@ -1538,11 +1308,7 @@
     $('#monitor-memory').textContent = memory.enabled ? 'Stop tracking changes' : 'Track executable changes';
     $('#disarm-guard').disabled = !memory.guard;
     $('#memory-coverage').textContent = memory.enabled ? memory.coverage : 'Select a region to inspect it. Execution guards temporarily remove execute permission.';
-    const select = $('#memory-baseline'), chosen = select.value;
-    select.innerHTML = (memory.snapshots || []).map(s => `<option value="${s.id}">#${s.id} ${esc(s.label)} · ${hx(s.addr)}</option>`).join('');
-    if ([...select.options].some(o => o.value === chosen)) select.value = chosen;
-    $('#compare-memory').disabled = !select.options.length;
-    $('#memory-width').value = String(st.memory_width || 16);
+    $('#memory-width').value = String(st.memory?.width || 16);
   }
   async function refreshRegions() {
     const run_id=lastState?.run_id;
@@ -1563,32 +1329,12 @@
     $$('[data-svc]', $('#regions-table')).forEach(b => b.onclick = async () => { const r = result.regions[+b.dataset.svc]; const scan = await analysis('scan_syscalls',{addr:r.base,size:Math.min(r.size,256*1024)}); if (scan) appendConsole('Live syscall scan: '+scan.sites+' sites in '+scan.bytes_scanned+' bytes',false); });
     $$('[data-guard]', $('#regions-table')).forEach(b => b.onclick = async () => { b.disabled = true; await analysis('execution_guard',{addr:result.regions[+b.dataset.guard].base}); await refreshRegions(); });
   }
-  async function snapshotMemory() {
-    if (!lastState || !lastState.memory) return;
-    const size = await promptDialog({title:'Snapshot memory and strings', value:'256', hint:'1 byte to 1 MiB. Captures the current Memory address; keeps the latest eight snapshots.'});
-    if (size === null) return;
-    const result = await analysis('memory_snapshot',{addr:lastState.memory.follow,size:size.trim(),label:'Memory snapshot'});
-    if (result) { $('#memory-baseline').value = String(result.id); appendConsole('Snapshot #'+result.id+' · '+result.size+' bytes · '+result.strings.length+' strings',false); }
-  }
-  async function compareMemory() {
-    const result = await analysis('memory_compare',{id:$('#memory-baseline').value}); if (!result) return;
-    const content = el('div','');
-    content.appendChild(traceText('p','m-hint',result.changed_bytes+' changed bytes'+(result.complete ? '' : ' · current memory is partially unreadable')));
-    const table = el('table','grid');
-    table.innerHTML = '<thead><tr><th>Address</th><th>Before</th><th>After</th></tr></thead><tbody>'
-      + result.changes.map(c => `<tr><td>${esc(c.addr)}</td><td>${esc(c.before)}</td><td class="c-green">${esc(c.after)}</td></tr>`).join('')+'</tbody>';
-    content.appendChild(table);
-    content.appendChild(traceText('h4','','New or changed strings'));
-    content.appendChild(traceText('pre','mono trace-content',result.strings_added.map(s => s.addr+' '+s.text).join('\n') || '(none)'));
-    content.appendChild(traceText('h4','','Removed strings'));
-    content.appendChild(traceText('pre','mono trace-content',result.strings_removed.map(s => s.addr+' '+s.text).join('\n') || '(none)'));
-    analysisDialog('Memory comparison · snapshot #'+result.id,content);
-  }
   async function openTraceConfiguration() {
     const config = await analysis('tracer_config'); if (!config) return;
     const content = el('div','');
     const budget = config.hardware_budget || {};
     content.innerHTML = `<p class="m-hint">Hardware sites: ${esc(budget.used || 0)} / ${esc(budget.capacity || '?')} used. Two slots are reserved for return/step observations. Disable tracing before changing configuration.</p>`
+      + '<label class="m-hint">Caller filter<select class="m-input" id="trace-depth"><option value="1">Strict · direct caller</option><option value="5">Balanced · 5 frames</option><option value="32">Wide · 32 frames</option><option value="0">No caller filter</option></select></label>'
       + '<label class="m-hint">Preset<select class="m-input" id="trace-preset"><option value="all">All APIs (software)</option>'+Object.keys(config.presets).map(k => `<option>${esc(k)}</option>`).join('')+'<option value="custom">Custom API list</option></select></label>'
       + '<label class="m-hint">Exact API names, comma separated<input class="m-input" id="trace-hooks"></label>'
       + '<label><input type="checkbox" id="trace-hardware"> Hardware entry breakpoints</label><br>'
@@ -1597,12 +1343,13 @@
     content.appendChild(el('p','m-hint',config.coverage || ''));
     const dialog = analysisDialog('Trace configuration',content);
     const presets = $('#trace-preset'), hooks = $('#trace-hooks');
+    $('#trace-depth').value = String(lastState.trace_status.depth);
     hooks.value = (config.hooks || []).join(', '); presets.value = config.hooks ? 'custom':'all';
     $('#trace-hardware').checked = config.hardware; $('#trace-returns').checked = config.returns;
     presets.onchange = () => { hooks.value = (config.presets[presets.value] || []).join(', '); };
     $('#trace-hardware').onchange = () => { if ($('#trace-hardware').checked && presets.value === 'all') { presets.value = 'file'; presets.onchange(); } };
     const save = el('button','btn primary','Apply'); save.disabled = !!(lastState && lastState.trace_status.on);
-    save.onclick = async () => { const result = await analysis('tracer_config',{hooks:hooks.value.trim() ? hooks.value.split(',').map(v => v.trim()).filter(Boolean) : null, hardware:$('#trace-hardware').checked,returns:$('#trace-returns').checked}); if (result) closeModal(); };
+    save.onclick = async () => { const result = await analysis('tracer_config',{depth:Number($('#trace-depth').value),hooks:hooks.value.trim() ? hooks.value.split(',').map(v => v.trim()).filter(Boolean) : null, hardware:$('#trace-hardware').checked,returns:$('#trace-returns').checked}); if (result) closeModal(); };
     dialog.foot.prepend(save);
   }
   function openIdentityProfile() {
@@ -1624,7 +1371,7 @@
     $('#continue-entry').onclick = () => cmd('continue_entry');
     $('#defense-summary').onclick = openDefenses;
     $('#memory-width').onchange = () => cmd('view_options',{memory_width:+$('#memory-width').value});
-    $('#snapshot-memory').onclick = snapshotMemory; $('#compare-memory').onclick = compareMemory;
+    $('#strings-rescan').onclick=()=>cmd('scan_strings',{encoding:$('#string-encoding').value});
     $('#refresh-regions').onclick = refreshRegions;
     $('#pending-review').onclick = () => { if (pendingPrompt) onPrompt(pendingPrompt); };
     $('#monitor-memory').onclick = async () => { await analysis('memory_monitor',{enabled:!(lastState.memory_analysis || {}).enabled}); await refreshRegions(); };
@@ -1666,8 +1413,7 @@
       recenter:()=>{const row=$('#disasm .drow[data-addr="'+(selDisasm==null?(lastState&&lastState.pc):selDisasm)+'"]');if(row&&row.offsetParent!==null)row.scrollIntoView({block:'center'});},
       setPins:pins=>{pinnedRegisters=pins;if(lastState)renderRegs(lastState);}});
     workspace.mount();
-    setStatus('none', 0, null);
-    setInterval(tick, 1000);
+    setStatus('none', null);
     connect();
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);

@@ -50,7 +50,7 @@
       if(options.chooseStop) {
         const label=document.createElement('label'), select=document.createElement('select');
         label.append('First stop ',select);
-        select.add(new Option('Before initializers','loader'));select.add(new Option('Main entry','entry'));
+        select.add(new Option('Loader (early startup)','loader'));select.add(new Option('Program entry','entry'));
         select.value=options.stop;
         select.onchange=()=>{options.stop=select.value;draw();};
         modal.querySelector('.m-body').prepend(label);
@@ -88,9 +88,9 @@
         const oldFocus=document.activeElement?.dataset.setupKey;
         controls.replaceChildren();
         for(const tab of modal.querySelectorAll('.setup-sections button')) tab.setAttribute('aria-pressed',String(tab.textContent===section));
-        footer.textContent=draft?'Next launch · '+(before?'before initializers':'main entry'):paused?readiness(state):'Pause the target to edit setup';
+        footer.textContent=draft?'Next launch · '+(before?'before initializers':'program entry'):paused?readiness(state):'Pause the target to edit setup';
         if(section==='Preset') {
-          controls.innerHTML='<h3>Debugger visibility</h3><p>Apply at the main entry point. Removing this preset restores settings that were enabled independently.</p>';
+          controls.innerHTML='<h3>Debugger visibility</h3><p>Apply at the program entry point. Removing this preset restores settings that were enabled independently.</p>';
           const list=document.createElement('ul');
           for(const [key,label] of sections.Visibility.filter(row=>members[row[0]])) {
             const item=document.createElement('li'); item.textContent=label+(preset?'':d[key]?' · already enabled':' · enable'); list.append(item);
@@ -98,7 +98,13 @@
           controls.append(list);
           const b=button(controls,preset?'Remove preset':'Apply preset',()=>set('all_anti',!preset),locked||(!preset && !atEntry));
           b.dataset.setupKey='all_anti';
-          if(!atEntry) controls.append(document.createTextNode(' Available at main entry.'));
+          if(!atEntry) {
+            const hint=document.createElement('p');
+            hint.textContent=draft ? 'Select Program entry as the first stop to use this preset.' :
+              before ? 'Paused in the loader. Close this panel and choose Run to program entry.' :
+              'This preset is available only at program entry.';
+            controls.append(hint);
+          }
           if(!draft) {
             for (const key of problems(state)) {
               const group=Object.keys(sections).find(name=>sections[name].some(row=>row[0]===key));
@@ -129,7 +135,7 @@
             const timingDraft=draft && key==='anti_timing';
             if(timingDraft) reasons.push('Configure rules after launch');
             const wrongStop=entryOnly.includes(key) && !before && !atEntry && !on;
-            if(wrongStop) reasons.push('Requires main entry');
+            if(wrongStop) reasons.push('Requires program entry');
             if(key==='anti_timing' && !draft) reasons.push((d.timing_rules || []).length+' rules · '+Object.values(d.timing_hits||{}).reduce((a,b)=>a+b,0)+' hits');
             if(key==='analysis_cloak' && d.analysis_cloak && !draft) reasons.push((d.analysis_cloak_resolved||0)+' resolved · '+(d.analysis_cloak_deferred||0)+' deferred');
             if(key==='auto_clock' && on && !draft) {
@@ -143,7 +149,7 @@
             if(error) reasons.unshift(error);
             if(problems(state).has(key) && !draft) reasons.unshift('Needs attention');
             const waiting=queued || (draft && on && before && entryOnly.includes(key));
-            const status=waiting?'Queued for main entry':needsParent?'Inactive':on?(draft?'Selected':'Active'):'Off';
+            const status=waiting?'Queued for program entry':needsParent?'Inactive':on?(draft?'Selected':'Active'):'Off';
             input.disabled=!!(locked || implied || needsParent || timingDraft || wrongStop ||
               (!draft && d.analysis_cloak && ['flag_scrubs','parent'].includes(key)));
             input.onchange=()=>set(key,input.checked);

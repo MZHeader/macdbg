@@ -2,9 +2,7 @@
 dicts the web frontend renders. Mirrors what the Tk panes drew."""
 from __future__ import annotations
 
-from typing import List, Optional
-
-from macdbg.core.memory import hexdump_rows
+from typing import List
 
 from .syntax import mnemonic_class, operand_spans
 
@@ -85,13 +83,3 @@ def disasm_json(rows) -> List[dict]:
 def regs_json(rows) -> List[dict]:
     return [{"name": r.name, "value": r.value, "changed": bool(r.changed),
              "annot": r.annotation or ""} for r in rows]
-
-
-def hex_json(base: int, data: bytes, width: int = 16,
-             focus_addr: Optional[int] = None, focus_len: int = 1) -> dict:
-    rows = []
-    for addr, hex_part, ascii_part in hexdump_rows(data, base, width):
-        rows.append({"addr": addr, "hex": hex_part, "ascii": ascii_part})
-    return {"base": base, "width": width, "rows": rows,
-            "focus": ({"addr": focus_addr, "len": focus_len}
-                      if focus_addr is not None else None)}
