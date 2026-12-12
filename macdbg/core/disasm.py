@@ -6,7 +6,7 @@ from typing import Callable, List, Optional
 
 import lldb
 
-from .arm64_operands import memory_access
+from .arm64_operands import MASK, memory_access
 from .pointer_preview import preview_address
 from .registers import read_unsigned
 
@@ -29,13 +29,19 @@ class DisasmRow:
 
 
 _INT_RE = re.compile(r"#-?(?:0x[0-9a-fA-F]+|\d+)")
-_HEX_ADDR_RE = re.compile(r"0x[0-9a-fA-F]+")
 _REG_RE = re.compile(r"\b([xw](?:[12]?\d|3[01])|sp|xzr|wzr|lr|fp)\b", re.IGNORECASE)
 
 
 def _first_reg(operands: str) -> Optional[str]:
     m = _REG_RE.search(operands)
     return m.group(0).lower() if m else None
+
+
+def _x_register(name: str) -> Optional[str]:
+    """Canonical X register clobbered by an ARM64 operand, including aliases."""
+    if re.fullmatch(r'[wx](?:[12]?\d|30)', name):
+        return 'x' + name[1:]
+    return {'fp': 'x29', 'lr': 'x30'}.get(name)
 
 
 def _addr_base_reg(operands: str) -> Optional[str]:
@@ -46,35 +52,16 @@ def _addr_base_reg(operands: str) -> Optional[str]:
     return regs[1].lower() if len(regs) >= 2 else None
 
 
-def _first_hex_addr(operands: str) -> Optional[int]:
-    m = _HEX_ADDR_RE.search(operands)
-    if not m:
+def _adrp_page(pc: int, operands: str) -> Optional[int]:
+    """LLDB prints either a page delta (x8, 4) or an absolute hex address."""
+    match = re.fullmatch(r'\s*(?:x\d+|fp|lr),\s*(#?)(-?(?:0x[\da-f]+|\d+))\s*', operands, re.I)
+    if not match:
         return None
-    try:
-        v = int(m.group(0), 16)
-    except ValueError:
-        return None
-    if v < 0x10000:
-        return None
-    return v
-
-
-_ADRP_IMM_RE = re.compile(r"adrp?\s+[xw]\d+\s*,\s*#?(-?(?:0x[0-9a-fA-F]+|\d+))",
-                          re.IGNORECASE)
-
-
-def _parse_adrp_imm(operands: str) -> Optional[int]:
-    """Parse the trailing immediate of an adrp for lldb versions that print
-    the shifted immediate ('adrp x8, 4') rather than the final address."""
-    m = re.match(r"\s*[xw]\d+\s*,\s*#?(-?(?:0x[0-9a-fA-F]+|\d+))\s*$",
-                 operands, re.IGNORECASE)
-    if not m:
-        return None
-    tok = m.group(1)
-    try:
-        return int(tok, 16) if tok.lower().startswith("0x") or tok.startswith("-0x") else int(tok)
-    except ValueError:
-        return None
+    token = match[2].lower()
+    value = int(token, 16 if '0x' in token else 10)
+    if not match[1] and token.startswith('0x'):
+        return value
+    return ((pc & ~0xfff) + (value << 12)) & MASK
 
 
 def _preview_addr(read_mem, target: lldb.SBTarget, addr: int) -> str:
@@ -84,24 +71,23 @@ def _preview_addr(read_mem, target: lldb.SBTarget, addr: int) -> str:
 def _annotate_pairs(rows: List[DisasmRow], read_mem, target: lldb.SBTarget) -> None:
     """Find adrp+add / adrp+ldr pairs and attach a preview of what the
     computed address holds."""
+    leaders = {_branch_target(row.operands) for row in rows if row.mnemonic in _BRANCH_MNEMONICS}
     for i, row in enumerate(rows):
         if row.mnemonic.lower() != "adrp":
             continue
-        page = _first_hex_addr(row.operands) if '#' not in row.operands else None
+        page = _adrp_page(row.addr, row.operands)
         if page is None:
-            imm_val = _parse_adrp_imm(row.operands)
-            if imm_val is None:
-                continue
-            page = (row.addr & ~0xFFF) + (imm_val << 12)
-        reg = _first_reg(row.operands)
+            continue
+        reg = _x_register(_first_reg(row.operands) or '')
         if reg is None:
             continue
         for j in range(i + 1, min(i + 6, len(rows))):
             nxt = rows[j]
             mn = nxt.mnemonic.lower()
-            if mn.startswith(('b', 'ret', 'cb', 'tb', 'svc', 'hlt', 'eret')):
+            if (nxt.addr in leaders or nxt.addr != rows[j-1].addr + 4
+                    or mn.startswith(('b', 'ret', 'cb', 'tb', 'svc', 'hlt', 'eret'))):
                 break
-            base = _addr_base_reg(nxt.operands)
+            base = _x_register(_addr_base_reg(nxt.operands) or '')
             if mn == "add" and base == reg:
                 # A register-index shift (e.g. x3, lsl #3) is not an offset.
                 fields = [s.strip() for s in nxt.operands.split(',')]
@@ -110,6 +96,7 @@ def _annotate_pairs(rows: List[DisasmRow], read_mem, target: lldb.SBTarget) -> N
                 if len(fields) == 4 and fields[3] != 'lsl #12':
                     break
                 effective = page + (int(fields[2][1:], 0) << (12 if len(fields) == 4 else 0))
+                effective &= 0xffffffff if fields[0].startswith('w') else MASK
                 preview = _preview_addr(read_mem, target, effective)
                 if preview:
                     nxt.inline_hint = "= {:#x}  {}".format(effective, preview)
@@ -127,7 +114,7 @@ def _annotate_pairs(rows: List[DisasmRow], read_mem, target: lldb.SBTarget) -> N
                     nxt.inline_hint = "load @ {:#x}  {}".format(addr, preview)
                 break
             # A W-register write clobbers the corresponding X register.
-            if any(r == reg or r == 'w' + reg[1:] for r in _REG_RE.findall(nxt.operands)):
+            if any(_x_register(r) == reg for r in _REG_RE.findall(nxt.operands)):
                 break
 
 
@@ -163,6 +150,9 @@ def disasm_around(target: lldb.SBTarget, pc: int, count: int = 512,
     count = min(count, (hi - lo) // 4)
     start = max(lo, min(anchor - (count // 2) * 4, hi - count * 4))
     insns = target.ReadInstructions(lldb.SBAddress(start, target), count)
+    # A short decode may include preceding instructions but miss the selection.
+    if start < anchor and insns.GetSize() <= (anchor - start) // 4:
+        insns = target.ReadInstructions(lldb.SBAddress(anchor, target), min(count, (hi - anchor)//4))
     if not insns.GetSize() and count > 1:
         insns = target.ReadInstructions(lldb.SBAddress(anchor, target), 1)
     out: List[DisasmRow] = []
@@ -355,11 +345,16 @@ def _evaluate_condition(row: DisasmRow, frame: "lldb.SBFrame") -> Optional[bool]
             bit = int(bit_tok, 16) if bit_tok.lower().startswith("0x") else int(bit_tok)
         except ValueError:
             return None
+        if not 0 <= bit < (32 if rn.startswith('w') else 64):
+            return None
         bit_set = ((val >> bit) & 1) == 1
         return (not bit_set) if mn == "tbz" else bit_set
     if not mn.startswith("b."):
         return None
     cond = mn[2:]
+    # Both A64 condition codes 1110 and 1111 always hold.
+    if cond in ('al', 'nv'):
+        return True
     v = read_unsigned(frame, "cpsr")
     if v is None:
         return None
@@ -382,22 +377,14 @@ def _evaluate_condition(row: DisasmRow, frame: "lldb.SBFrame") -> Optional[bool]
         "lt": n != ov,
         "gt": z == 0 and n == ov,
         "le": z == 1 or n != ov,
-        "al": True,
-        "nv": False,
     }
     return table.get(cond)
 
 
 def _branch_target(operands: str) -> Optional[int]:
-    """Extract the branch target from an arm64 branch operand (the last hex
-    operand, which is the target for b, b.cond, cbz/cbnz, and tbz/tbnz)."""
-    hex_addrs = _HEX_ADDR_RE.findall(operands)
-    if not hex_addrs:
-        return None
-    try:
-        return int(hex_addrs[-1], 16)
-    except ValueError:
-        return None
+    """Only a decoded final address is a target. TBZ also has a hex bit index."""
+    token = operands.rsplit(',', 1)[-1].strip()
+    return int(token, 16) if re.fullmatch(r'0x[0-9a-fA-F]+', token) else None
 
 
 def extract_addr(operands: str) -> Optional[int]:

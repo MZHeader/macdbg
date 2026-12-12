@@ -35,8 +35,37 @@ assert.equal(delayed.scroll,0);
 assert.equal(model.matchesDump(delayed,3,memory),false);
 assert.equal(model.matchesDump(delayed,4,memory),false);
 assert.equal(model.matchesDump(delayed,4,{addr:0x1100}),true);
+// Stale follow events must not push another tab's address into our history.
+const follow={memory:{follow:0x8000},follow_slot:1,follow_token:3};
+assert.equal(model.followDestination(follow,1,3,0x1000),0x8000);
+assert.equal(model.followDestination(follow,0,3,0x1000),null);
+assert.equal(model.followDestination(follow,1,4,0x1000),null);
+assert.equal(model.followDestination({memory:follow.memory},0,4,0x8000),null);
+assert.equal(model.followDestination({memory:{follow:0x9400}},0,4,0x8000),0x9400);
+const pageState={run_id:'test',stop_id:6,thread_id:'10',frame_index:0};
+const queryKey=model.pageKey(pageState,'/A/common','$pc');
+for(const delta of [{run_id:'test2'},{stop_id:7},{thread_id:'11'},{frame_index:1},{pc:0x8000}])
+  assert.notEqual(model.pageKey({...pageState,...delta},'/A/common','$pc'),queryKey);
+assert.notEqual(model.pageKey(pageState,'/B/common','$pc'),queryKey);
+assert.notEqual(model.pageKey(pageState,'/A/common','$sp'),queryKey);
 assert.equal(model.selectionFocus({addr:0x10,size:4},0x13),0x10);
 assert.equal(model.selectionFocus({addr:0x10,size:4},0x10),0x13);
+const words=model.typed(model.encodeUtf16('a🙂C'),'utf16');
+for(const text of ['a🙂C','\uFEFFtext','東京'])
+  assert.equal(model.decodeUtf16Edit(model.encodeUtf16(text)),text);
+for(const bytes of [[0],[0,0],[0,0xd8],[10,0],[13,0]])
+  assert.equal(model.decodeUtf16Edit(bytes),null);
+assert.deepEqual(model.typedSelection(words,0x100,0x100),{addr:0x100,size:2,anchor:0x100,focus:0x100});
+const emoji=model.typedSelection(words,0x100,0x100,null,1);
+assert.deepEqual(emoji,{addr:0x102,size:4,anchor:0x102,focus:0x102});
+const reverse=model.typedSelection(words,0x100,emoji.focus,emoji.anchor,-1);
+assert.deepEqual(reverse,{addr:0x100,size:6,anchor:0x102,focus:0x100});
+assert.equal(model.selectionFocus(reverse,reverse.anchor),reverse.focus);
+assert.equal(model.typedSelection(words,0x100,emoji.focus,0x100,1).size,8);
+assert.equal(model.typedSelection([],0x100,0x100),null);
+const pointers=model.typed(memory.bytes,'pointers');
+assert.equal(model.typedSelection(pointers,0x1000,0x1007,null,1).addr,0x1008);
+assert.equal(model.typedSelection(pointers,0x1000,0x1010,0x1000).size,24);
 const liveLoad = {
   process_state:'stopped',frame_index:0,pc:8,
   disasm:[{addr:8,ops:[['x0','op-reg'],['#0x10','op-imm']]},

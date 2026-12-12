@@ -84,7 +84,7 @@
         requestAnimationFrame(()=>u.recenter());
         decorateTables();
       }
-      let restoring=null, serial=0;
+      let restoring=null, serial=0, followToken=0;
       function capture(name) {
         if (name==='history') return {record:advanced.capture()};
         if (name==='graph') return {graphAddress:address(),overview,zoom:$('#graph-zoom').value};
@@ -113,8 +113,11 @@
           if(item.symbolPage===symbolNext && item.symbolQuery===symbolQuery) shell.restoreScroll(item);
           else loadSymbols(false).then(()=>shell.restoreScroll(item));
         }
-        if(item.view==='references' && item.referenceNext && item.referenceQuery!==referenceQuery)
-          loadReferences(false).then(()=>shell.restoreScroll(item));
+        if(item.view==='references' && item.referenceQuery!==referenceQuery) {
+          if(item.referenceQuery && item.referenceQuery===referenceKey())
+            loadReferences(false).then(()=>shell.restoreScroll(item));
+          else clearReferences();
+        }
         if(item.view!=='cpu' || item.run!==state.run_id)return;
         // Never interpret stale anonymous addresses or byte selections at a later stop.
         if(item.stop!==state.stop_id || item.thread!==state.thread_id || item.frame!==state.frame_index) {
@@ -123,9 +126,11 @@
           toast('The stop, thread or frame changed. Showing the current CPU state.');
           return;
         }
+        ++followToken;
         const token=++serial;
         restoring={item,token};
-        u.cmdSync('restore_view',{run_id:item.run,stop_id:item.stop,token,center:item.center,memory:item.memory})
+        u.cmdSync('restore_view',{run_id:item.run,stop_id:item.stop,thread_id:item.thread,frame_index:item.frame,
+          token,center:item.center,memory:item.memory})
           .then(result=>{if(!result && restoring?.token===token)restoring=null;});
       }
       function showView(name,mode='view') {
@@ -204,6 +209,7 @@
       }
       function selectDump(slot, viaTab=false) {
         if (!paused() || !Number.isInteger(slot) || slot<0 || slot>=dumps.length) return;
+        restoring=null;
         if(viaTab && activeDump!==slot)shell.enter('cpu','tab');
         if(dumps[activeDump].data)dumps[activeDump].scroll=$('#memory').scrollTop;
         activeDump=slot;
@@ -212,16 +218,19 @@
         $('#dump-format').value=(settings.dump_formats||['hex','hex','hex','hex'])[activeDump];
         const model=dumps[slot];
         if(model.addr==null) M.historyPush(model,state.pc);
-        lastFollow=model.addr;
+        // An edit in another tab may have changed this range at the same stop.
+        model.data=null;
+        ++model.request;
         renderDump();
-        u.cmd('follow_mem',{addr:lastFollow});
+        u.cmd('follow_mem',{...editContext(state),frame_index:state.frame_index,addr:model.addr,
+          slot,token:++followToken});
       }
       function followMemory(value,slot=activeDump) {
         if(!paused()){toast('Pause the target to follow live memory.');return;}
         if(!Number.isSafeInteger(Number(value))||Number(value)<0){toast('Tagged or noncanonical pointer — resolve its address before following it.');return;}
         showView('cpu','jump');
         const model=dumps[slot];M.historyPush(model,Number(value));selection=null;anchor=null;
-        lastFollow=Number(value);selectDump(slot);
+        selectDump(slot);
       }
       async function refreshDump() {
         const index=activeDump, model=dumps[index];
@@ -264,19 +273,33 @@
             return `<div class="hrow typed-row" data-addr="${data.addr+row.offset}" data-hex="${M.hex(data.bytes.slice(row.offset,row.offset+row.size))}" data-byte="${data.addr+row.offset}" data-size="${row.size}"><span class="c-addr">${hx(data.addr+row.offset)}</span><span ${format==='pointers'?`data-pointer="${esc(row.value)}" class="operand-link"`:''}>${esc(row.value)}</span><span class="c-str">${esc(annotation&&format==='pointers'?annotation.text:'')}</span></div>`;
           }).join('');
         }
-        $('#memory').innerHTML=html || '<div class="empty-note">Memory is unreadable.</div>';
+        const empty=data.bytes.length ? 'No complete value in this format. Choose Hex + ASCII to inspect the available bytes.' : 'Memory is unreadable.';
+        $('#memory').innerHTML=html || '<div class="empty-note">'+empty+'</div>';
+        $('#dump-edit').disabled=!paused() || !html;
         $('#memory').scrollTop=model.scroll;
-        $('#mem-follow-info').textContent=[state.memory?.search, data.bytes.length+' bytes', data.complete?'':'partial read'].filter(Boolean).join(' · ');
+        const match=state.memory?.follow===model.addr ? state.memory.search : '';
+        $('#mem-follow-info').textContent=[match, data.bytes.length+' bytes', data.complete?'':'partial read'].filter(Boolean).join(' · ');
         selectionInfo();
       }
       function selectionInfo() {
         $$('#memory [data-byte]').forEach(cell=>cell.classList.toggle('selected',!!selection && +cell.dataset.byte>=selection.addr && +cell.dataset.byte<selection.addr+selection.size));
         $('#dump-selection').textContent=selection?`${hx(selection.addr)} · ${selection.size} byte${selection.size===1?'':'s'} selected · double-click or type hex to edit`:'Click a byte; Shift-click or drag to select a range.';
       }
-      function chooseByte(addr,extend=false) {
+      function chooseByte(addr,extend=false,step=0) {
         const data=dumps[activeDump].data;if(!data)return;
-        if(!extend || anchor==null)anchor=addr;
-        selection=M.range(anchor,addr,data.addr,data.bytes.length);selectionInfo();
+        const format=$('#dump-format').value;
+        if(format==='hex') {
+          const focus=Math.max(data.addr,Math.min(data.addr+data.bytes.length-1,addr+step));
+          if(!extend || anchor==null)anchor=focus;
+          selection=M.range(anchor,focus,data.addr,data.bytes.length);
+        } else {
+          const span=M.typedSelection(M.typed(data.bytes,format),data.addr,addr,extend?anchor:null,Math.sign(step));
+          if(!span)return;
+          anchor=span.anchor;
+          selection={addr:span.addr,size:span.size};
+          if(step)$('#memory [data-byte="'+span.focus+'"]')?.scrollIntoView({block:'nearest'});
+        }
+        selectionInfo();
       }
       function copySelection() {
         const data=dumps[activeDump].data;if(!selection||!data)return false;
@@ -285,9 +308,13 @@
       async function editSelection(mode='hex') {
         const data=dumps[activeDump].data;if(!data || !paused())return;
         const context=editContext(state);
-        const range=selection||{addr:data.addr,size:1},bytes=data.bytes.slice(range.addr-data.addr,range.addr-data.addr+range.size);
-        const binary=mode==='ascii'&&bytes.some(b=>b<32||b>126);if(binary)mode='hex';
-        const value=mode==='hex'?M.hex(bytes):new TextDecoder(mode==='utf16'?'utf-16le':'utf-8').decode(Uint8Array.from(bytes));
+        if(!selection)chooseByte(data.addr);
+        if(!selection)return;
+        const range=selection,bytes=data.bytes.slice(range.addr-data.addr,range.addr-data.addr+range.size);
+        const decoded=mode==='utf16'?M.decodeUtf16Edit(bytes):null;
+        const binary=(mode==='ascii'&&bytes.some(b=>b<32||b>126)) || (mode==='utf16'&&decoded==null);
+        if(binary)mode='hex';
+        const value=mode==='hex'?M.hex(bytes):decoded??String.fromCharCode(...bytes);
         const text=await u.promptDialog({title:'Edit '+range.size+' selected byte(s) · '+hx(range.addr),value,hint:(binary?'Binary bytes selected; displaying hex. ':'')+'Writes from the selected address. Undo is available until the target executes again.'});
         if(text===null||text===value)return;
         try {
@@ -387,7 +414,7 @@
         if(!paused())return;
         if(addr===state.pc && !state.disasm_center){++infoRequest;renderInfo(state.instruction_info);return;}
         const request=++infoRequest,result=await call('instruction',{address:hx(addr)});
-        if(request===infoRequest && result)renderInfo(result);
+        if(request===infoRequest)renderInfo(result);
       }
       function operand(node) {selectedOperand=node.textContent.trim();$$('#disasm .operand-link').forEach(n=>n.classList.toggle('selected',n===node));}
       function followOperand() {
@@ -469,19 +496,41 @@
         $('#close-comparison').onclick=()=>{comparisonId=null;comparisonRequest++;panel.classList.add('hidden');};
         const baseline=(state.memory_analysis.snapshots||[]).find(s=>s.id===result.id);if(baseline&&navigate)followMemory(baseline.addr);
       }
-      function populateModules() {
-        const names=(state.modules||[]).map(m=>m[0]);
-        ['#symbol-module','#reference-module'].forEach(id=>{const select=$(id),previous=select.value;if(select.dataset.modules===JSON.stringify(names))return;select.dataset.modules=JSON.stringify(names);select.innerHTML=names.map(n=>`<option>${esc(n)}</option>`).join('');if(names.includes(previous))select.value=previous;});
+      function populateModules(reset) {
+        const names=(state.modules||[]).map(m=>m[4]||m[0]);
+        const key=JSON.stringify(names);
+        const target=state.target||'';
+        const main=names.includes(target)?target:target.split('/').pop();
+        for(const id of ['#symbol-module','#reference-module']) {
+          const select=$(id), previous=select.value;
+          if(!reset && select.dataset.modules===key)continue;
+          select.dataset.modules=key;
+          select.replaceChildren(...names.map(name=>new Option(name,name)));
+          if(!reset && names.includes(previous))select.value=previous;
+          else if(names.includes(main))select.value=main;
+        }
       }
       let symbolQuery='';
+      const symbolKey=()=>M.pageKey(state,$('#symbol-module').value,$('#symbol-search').value);
+      function clearSymbols() {
+        clearTimeout(refreshTimer);
+        ++symbolRequest;
+        symbols=[];symbolNext=0;symbolQuery='';
+        $('#symbol-table').replaceChildren();
+        $('#symbol-count').textContent='';
+        $('#symbol-more').disabled=true;
+      }
       async function loadSymbols(more) {
         if(!paused())return;
-        if(!more){symbols=[];symbolNext=0;}
-        const request=++symbolRequest,pid=state.process_id;
+        const key=symbolKey();
+        if(!more || key!==symbolQuery)clearSymbols();
+        const request=++symbolRequest;
+        $('#symbol-more').disabled=true;
         const args={query:$('#symbol-search').value,module:$('#symbol-module').value,offset:symbolNext};
         const result=await call('symbols',args);
-        if(!result || request!==symbolRequest || pid!==state.process_id)return;
-        symbolQuery=JSON.stringify([args.module,args.query]);
+        if(request!==symbolRequest)return;
+        if(!result || !paused() || key!==symbolKey()){clearSymbols();return;}
+        symbolQuery=key;
         symbols=symbols.concat(result.rows).slice(-2000);symbolNext=result.next;$('#symbol-more').disabled=result.complete;$('#symbol-count').textContent=symbols.length+' latest matches · scanned '+result.next+'/'+result.total;
         $('#symbol-table').innerHTML='<thead><tr><th>Symbol</th><th>Address</th><th>Kind</th><th>Actions</th></tr></thead><tbody>'+symbols.map((s,i)=>`<tr><td>${esc(s.name)}</td><td>${hx(s.addr)}</td><td>${esc(s.kind)}</td><td><button class="mini" data-symbol-follow="${i}">Follow</button><button class="mini" data-symbol-refs="${i}">References</button></td></tr>`).join('')+'</tbody>';
         $$('[data-symbol-follow]').forEach(b=>b.onclick=()=>{const symbol=symbols[+b.dataset.symbolFollow];if(symbol.kind==='data')followMemory(symbol.addr);else u.cmd('follow_disasm',{addr:symbol.addr});});
@@ -493,18 +542,32 @@
         $('#reference-address').value=hx(addr);
         loadReferences(false);
       }
-      let referenceQuery='', referenceRequest=0;
+      let referenceQuery='', referenceRequest=0, referenceAddress=null;
+      const referenceKey=()=>M.pageKey(state,$('#reference-module').value,$('#reference-address').value);
+      function clearReferences() {
+        ++referenceRequest;
+        references=[];referenceNext=0;referenceQuery='';referenceAddress=null;
+        $('#reference-table').replaceChildren();
+        $('#reference-coverage').textContent='';
+        $('#reference-more').disabled=true;
+        $('#find-references').disabled=!paused();
+      }
       async function loadReferences(more) {
-        if(!paused())return;if(!more){references=[];referenceNext=0;}
-        const run=state.run_id, token=++referenceRequest;
+        if(!paused())return;
+        const key=referenceKey();
+        if(!more || key!==referenceQuery)clearReferences();
+        const token=++referenceRequest;
         $('#find-references').disabled=true;$('#reference-more').disabled=true;
         const args={address:$('#reference-address').value,module:$('#reference-module').value,offset:referenceNext};
+        if(referenceNext && referenceAddress!=null)args.expected_address=referenceAddress;
         const result=await call('references',args);
         if(token!==referenceRequest)return;
-        $('#find-references').disabled=false;if(!result||run!==state.run_id)return;
-        referenceQuery=JSON.stringify([args.module,args.address]);
+        if(!result || !paused() || key!==referenceKey()){clearReferences();return;}
+        $('#find-references').disabled=false;
+        referenceQuery=key;
+        referenceAddress=result.address;
         references=references.concat(result.rows).slice(-4096);referenceNext=result.next;$('#reference-more').disabled=result.complete;
-        $('#reference-coverage').textContent=result.coverage+' · '+references.length+' latest matches · '+referenceNext+' bytes scanned'+(result.complete?(result.coverage_complete?' · complete':' · incomplete scan stopped'):' · more code remains');
+        $('#reference-coverage').textContent=(referenceAddress?'References to '+referenceAddress+' · ':'')+result.coverage+' · '+references.length+' latest matches · '+referenceNext+' bytes scanned'+(result.complete?(result.coverage_complete?' · complete':' · incomplete scan stopped'):' · more code remains');
         $('#reference-table').innerHTML='<thead><tr><th>Address</th><th>Instruction</th><th>Evidence</th></tr></thead><tbody>'+references.map(r=>`<tr data-ref="${r.addr}"><td>${hx(r.addr)}</td><td>${esc(r.mn+' '+r.ops)}</td><td>${esc(r.kind)}</td></tr>`).join('')+'</tbody>';
         $$('[data-ref]').forEach(r=>r.ondblclick=()=>{u.cmd('follow_disasm',{addr:r.dataset.ref});});decorateTables();
       }
@@ -513,8 +576,17 @@
         if(!paused() || at==null)return;
         const token=++graphRequest,run=state.run_id;
         const result=await call('graph',{address:hx(at),limit:+$('#graph-limit').value,offset:more===true&&graph?graph.next||0:0});
-        if(!result||token!==graphRequest||run!==state.run_id)return;
+        if(token!==graphRequest||run!==state.run_id||!paused())return;
+        if(!result){clearGraph();return;}
         graph=result;$('#graph-more').disabled=result.next==null;renderGraph();
+      }
+      function clearGraph() {
+        ++graphRequest;
+        graph=null;
+        $('#graph-canvas').replaceChildren();
+        $('#graph-title').textContent='';
+        $('#graph-coverage').textContent='';
+        if($('#graph-more'))$('#graph-more').disabled=true;
       }
       function renderGraph() {
         if(!graph)return;
@@ -633,7 +705,12 @@
           const rows=state.disasm||[],index=rows.findIndex(r=>r.addr===address()),next=rows[Math.max(0,Math.min(rows.length-1,index+(e.key==='ArrowDown'?1:-1)))];if(next){u.select(next.addr);$('#disasm .drow[data-addr="'+next.addr+'"]').scrollIntoView({block:'nearest'});}return true;
         }
         if(!editable && e.target.closest('#memory') && ['PageUp','PageDown'].includes(e.key)){followMemory(Math.max(0,(dumps[activeDump].addr||0)+(e.key==='PageDown'?512:-512)));return true;}
-        if(!editable && !e.altKey && e.target.closest('#memory') && selection && ['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key)){const delta={ArrowLeft:-1,ArrowRight:1,ArrowUp:-(state.memory?.width||16),ArrowDown:(state.memory?.width||16)}[e.key];chooseByte((e.shiftKey?M.selectionFocus(selection,anchor):selection.addr)+delta,e.shiftKey);return true;}
+        if(!editable && !e.altKey && e.target.closest('#memory') && selection && ['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key)){
+          const width=state.memory?.width||16;
+          const delta={ArrowLeft:-1,ArrowRight:1,ArrowUp:-width,ArrowDown:width}[e.key];
+          chooseByte(e.shiftKey?M.selectionFocus(selection,anchor):selection.addr,e.shiftKey,delta);
+          return true;
+        }
         if(!editable && e.target.closest('#memory') && /^[\da-f]$/i.test(e.key) && !e.metaKey && !e.ctrlKey && selection && selection.size===1){const cell=$('#memory .byte-cell[data-byte="'+selection.addr+'"]');if(cell)inlineByte(cell,e.key);return true;}
         for(const [name,binding] of Object.entries(keys()))if(M.matches(e,binding)){
           if(editable && !/^F\d+$/.test(e.key) && !['actions','pause','console'].includes(name))return false;
@@ -659,11 +736,15 @@
           else if(value)compare(Number(value));
         };
         $('#new-breakpoint').onclick=()=>editBreakpoint();$('#new-watchpoint').onclick=()=>editWatchpoint();
-        $('#memory').onmousedown=e=>{const cell=e.target.closest('[data-byte]');if(!cell||e.button!==0||e.target.matches('input'))return;e.preventDefault();$('#memory').focus();chooseByte(+cell.dataset.byte,e.shiftKey);if(!e.shiftKey && cell.dataset.size)chooseByte(+cell.dataset.byte+Number(cell.dataset.size)-1,true);dragging=true;};
+        $('#memory').onmousedown=e=>{const cell=e.target.closest('[data-byte]');if(!cell||e.button!==0||e.target.matches('input'))return;e.preventDefault();$('#memory').focus();chooseByte(+cell.dataset.byte,e.shiftKey);dragging=true;};
         $('#memory').onmouseover=e=>{const cell=e.target.closest('[data-byte]');if(dragging&&cell)chooseByte(+cell.dataset.byte,true);};document.addEventListener('mouseup',()=>dragging=false);
         $('#memory').ondblclick=e=>{const pointer=e.target.closest('[data-pointer]');if(pointer){followMemory(pointer.dataset.pointer);return;}const cell=e.target.closest('.byte-cell,.ascii-cell');if(cell){e.preventDefault();inlineByte(cell);}};
         $('#memory').onscroll=()=>dumps[activeDump].scroll=$('#memory').scrollTop;
-        $('#symbol-search').oninput=()=>{clearTimeout(refreshTimer);refreshTimer=setTimeout(()=>loadSymbols(false),180);};$('#symbol-module').onchange=()=>loadSymbols(false);$('#symbol-more').onclick=()=>loadSymbols(true);
+        $('#symbol-search').oninput=()=>{clearSymbols();refreshTimer=setTimeout(()=>loadSymbols(false),180);};
+        $('#symbol-module').onchange=()=>loadSymbols(false);$('#symbol-more').onclick=()=>loadSymbols(true);
+        $('#reference-address').oninput=clearReferences;
+        $('#reference-module').onchange=clearReferences;
+        $('#reference-address').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();loadReferences(false);}};
         $('#find-references').onclick=()=>loadReferences(false);$('#reference-more').onclick=()=>loadReferences(true);
         $('#graph-refresh').onclick=loadGraph;$('#graph-overview').onclick=()=>{overview=!overview;renderGraph();};$('#graph-zoom').oninput=()=>$('#graph-canvas').style.transform='scale('+$('#graph-zoom').value/100+')';
         $$('.workspace-split').forEach(split=>split.onmousedown=e=>{e.preventDefault();const box=$('#cpu-workspace').getBoundingClientRect(),top=split.dataset.drag==='top';let value;const move=event=>{value=Math.max(30,Math.min(80,100*(top?event.clientY-box.top:event.clientX-box.left)/(top?box.height:box.width)));document.documentElement.style.setProperty(top?'--cpu-top':'--cpu-left',value+'%');};const up=()=>{document.removeEventListener('mousemove',move);document.removeEventListener('mouseup',up);if(value!=null)saveSettings({[top?'top_percent':'left_percent']:value});};document.addEventListener('mousemove',move);document.addEventListener('mouseup',up);});
@@ -678,9 +759,15 @@
       }
       function onState(next) {
         const changed=!state||state.run_id!==next.run_id;
-        const newStop=changed || next.stop_id!==state.stop_id || next.thread_id!==state.thread_id || next.frame_index!==state.frame_index;
+        const newStop=changed || next.stop_id!==state.stop_id || next.thread_id!==state.thread_id ||
+          next.frame_index!==state.frame_index || next.pc!==state.pc;
         state=next;
         if (newStop || !paused()) {
+          ++followToken;
+          restoring=null;
+          clearReferences();
+          clearSymbols();
+          clearGraph();
           selection=anchor=selectedOperand=null;
           dragging=false;
           for (const dump of dumps) { dump.data=null; dump.request++; }
@@ -698,18 +785,15 @@
           activeDump=0;
           $$('#mem-tabs .tab').forEach((t,i)=>t.classList.toggle('active',i===0));
           $('#dump-format').value=settings.dump_formats?.[0]||'hex';
-          symbols=[];references=[];baselineId=null;symbolQuery=referenceQuery='';symbolNext=referenceNext=0;
+          baselineId=null;
           $('#reference-address').value='';
-          for(const id of ['symbol-table','reference-table','graph-canvas','regions-table','wp-table']) $('#'+id).replaceChildren();
-          for(const id of ['reference-coverage','symbol-count','graph-title','graph-coverage']) $('#'+id).textContent='';
+          for(const id of ['regions-table','wp-table']) $('#'+id).replaceChildren();
           if(view==='runs') investigation.refresh();
           for(const model of dumps) {
             Object.assign(model,{addr:null,history:[],index:-1,scroll:0});
           }
           lastFollow=comparisonId=null;
-          ++symbolRequest;
           ++comparisonRequest;
-          graph=null;
           $('#dump-comparison').classList.add('hidden');
           // Older sessions stored extra memory tab addresses as watches.
           for(const w of next.saved_watches||[]) {
@@ -742,18 +826,21 @@
           u.select(restoringItem.selected);
           shell.restoreScroll(restoringItem);
         }
-        if(next.memory && next.memory.follow!==lastFollow){
-          lastFollow=next.memory.follow;
+        const destination=next.restore_token!=null && !restoringItem ? null :
+          M.followDestination(next,activeDump,followToken,lastFollow);
+        if(next.memory)lastFollow=next.memory.follow;
+        if(destination!=null && destination!==dumps[activeDump].addr){
           selection=anchor=null;
-          M.historyPush(dumps[activeDump],lastFollow);
+          M.historyPush(dumps[activeDump],destination);
           renderDump();
         }
         if(paused()) {
           ++infoRequest;
-          if(changed && view==='symbols')loadSymbols(false);
-          if(changed && view==='regions')u.refreshRegions();
+          populateModules(changed);
+          if(newStop && view==='symbols')loadSymbols(false);
+          if(newStop && view==='regions')u.refreshRegions();
           if(dumps[activeDump].addr==null)M.historyPush(dumps[activeDump],state.pc);
-          refreshDump();refreshStack();populateModules();
+          refreshDump();refreshStack();
           if(address()===state.pc && !state.disasm_center)renderInfo(state.instruction_info);else selected(address());
           if(view==='graph')loadGraph();
           if(comparisonId && view==='cpu'){if((state.memory_analysis.snapshots||[]).some(s=>s.id===comparisonId))compare(comparisonId,false);else{comparisonId=null;$('#dump-comparison').classList.add('hidden');}}

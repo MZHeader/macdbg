@@ -665,14 +665,8 @@ class Debugger:
         start/_start/main symbol, or None."""
         if not self.target or not self.target.IsValid():
             return None
-        exec_name = self.target.GetExecutable().GetFilename() or ""
-        exec_mod = None
-        for i in range(self.target.GetNumModules()):
-            m = self.target.GetModuleAtIndex(i)
-            if m.GetFileSpec().GetFilename() == exec_name:
-                exec_mod = m
-                break
-        if exec_mod is None:
+        exec_mod = self.target.FindModule(self.target.GetExecutable())
+        if not exec_mod.IsValid():
             return None
         hdr = exec_mod.GetObjectFileHeaderAddress().GetLoadAddress(self.target)
         if hdr not in (0, lldb.LLDB_INVALID_ADDRESS):
@@ -1514,8 +1508,13 @@ class Debugger:
                 loc = bp.GetLocationAtIndex(j)
                 if loc.GetLoadAddress() == addr:
                     bp_id = bp.GetID()
+                    if bp.GetNumLocations() > 1:
+                        raise ValueError("This breakpoint has multiple locations. Manage it in Breakpoints.")
                     self.delete_breakpoint(bp_id)
                     return ("removed", bp_id)
+        error = self._instruction_address_error(addr)
+        if error:
+            raise ValueError(error)
         if self.hw_breakpoints or self.analysis_cloak.enabled:
             bp = self.create_hardware_breakpoint_by_address(addr)
             return ("added (HW)", bp.GetID())
@@ -2541,6 +2540,8 @@ class Debugger:
             if bp.GetNumLocations() > 0:
                 loc = bp.GetLocationAtIndex(0)
                 addr = loc.GetLoadAddress()
+                if addr == lldb.LLDB_INVALID_ADDRESS:
+                    addr = 0
                 desc = str(loc.GetAddress().GetSymbol().GetName() or "")
             cmd_list = lldb.SBStringList()
             bp.GetCommandLineCommands(cmd_list)
@@ -2602,7 +2603,7 @@ class Debugger:
                 func = frame.GetFunctionName() or frame.GetSymbol().GetName() or ""
             name = th.GetName() or th.GetQueueName() or ""
             marker = "*" if th.GetThreadID() == selected_tid else " "
-            out.append((th.GetThreadID(), i, "{}{}".format(marker, name), pc, func))
+            out.append((th.GetThreadID(), th.GetIndexID(), "{}{}".format(marker, name), pc, func))
         return out
 
     def select_thread(self, thread_id: int) -> bool:
@@ -2641,26 +2642,28 @@ class Debugger:
             return False
         return self.process.SetSelectedThreadByID(best.GetThreadID())
 
-    def modules(self) -> List[Tuple[str, int, int, str]]:
-        out: List[Tuple[int, str, int, int, str]] = []
+    def modules(self, *, with_paths=False):
+        """Use LLDB's image header as the base. Size sums loaded sections, not holes."""
+        out = []
         if not self.target:
             return []
         for i in range(self.target.GetNumModules()):
             m = self.target.GetModuleAtIndex(i)
             name = m.GetFileSpec().GetFilename() or ""
-            base = 0
+            header = m.GetObjectFileHeaderAddress().GetLoadAddress(self.target)
+            base = header if header != lldb.LLDB_INVALID_ADDRESS else 0
             size = 0
             for s in range(m.GetNumSections()):
                 sec = m.GetSectionAtIndex(s)
                 la = sec.GetLoadAddress(self.target)
                 if la != lldb.LLDB_INVALID_ADDRESS and la != 0:
-                    if base == 0 or la < base:
+                    if header == lldb.LLDB_INVALID_ADDRESS and (base == 0 or la < base):
                         base = la
                     size += sec.GetByteSize()
             triple = m.GetTriple() or ""
-            out.append((base, name, base, size, triple))
-        out.sort()
-        return [(name, base, size, triple) for _, name, base, size, triple in out]
+            row = (name, base, size, triple)
+            out.append(row + (str(m.GetFileSpec()),) if with_paths else row)
+        return sorted(out, key=lambda row: (row[1], row[0]))
 
     _STRING_SECTIONS = (
         "__cstring", "__oslogstring", "__ustring",
@@ -2679,14 +2682,8 @@ class Debugger:
             raise ValueError('Minimum string length must be positive')
         if not self.target or not self.target.IsValid():
             return []
-        exec_name = self.target.GetExecutable().GetFilename() or ""
-        exec_mod = None
-        for i in range(self.target.GetNumModules()):
-            m = self.target.GetModuleAtIndex(i)
-            if m.GetFileSpec().GetFilename() == exec_name:
-                exec_mod = m
-                break
-        if exec_mod is None:
+        exec_mod = self.target.FindModule(self.target.GetExecutable())
+        if not exec_mod.IsValid():
             return []
         out = []
         for s in range(exec_mod.GetNumSections()):

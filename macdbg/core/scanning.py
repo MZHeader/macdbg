@@ -2,7 +2,9 @@
 import ctypes
 import re
 import struct
+from collections import deque
 from functools import lru_cache
+from heapq import merge
 import lldb
 
 
@@ -143,32 +145,49 @@ def chunks(dbg, budget, scope, address=None, size=None, cancelled=None):
         stats['reason'] = 'partial'
 
 
+def _windows(source, overlap):
+    """Carry contiguous bytes and the regions where they originated."""
+    carry, prior, regions = b'', None, deque()
+    for pos, data, base in source:
+        if prior != pos:
+            carry = b''
+            regions.clear()
+        if not regions or regions[-1][1] != base:
+            regions.append((pos, base))
+        start = pos - len(carry)
+        while len(regions) > 1 and regions[1][0] <= start:
+            regions.popleft()
+        buf = carry + data
+        yield start, buf, pos, regions
+        prior, carry = pos + len(data), buf[-overlap:] if overlap else b''
+
+
+def _region_at(regions, address):
+    return next(base for start, base in reversed(regions) if start <= address)
+
+
 def search(dbg, needle, max_hits, budget, scope, cancelled, address, size):
     if not needle or len(needle) > 1024*1024:
         raise ValueError('Enter a search pattern of 1 byte to 1 MiB')
-    hits, carry, prior = [], b'', None
-    for pos, data, base in chunks(dbg, budget, scope, address, size, cancelled):
-        if prior != pos:
-            carry = b''
-        buf = carry + data
+    hits = []
+    source = chunks(dbg, budget, scope, address, size, cancelled)
+    for start, buf, _, regions in _windows(source, len(needle)-1):
         index = buf.find(needle)
         while index >= 0:
-            hit = pos - len(carry) + index
+            hit = start + index
             hits.append(hit)
-            dbg.last_scan['hits'].append({'address': hex(hit), 'region': hex(base)})
+            dbg.last_scan['hits'].append({'address': hex(hit), 'region': hex(_region_at(regions, hit))})
             if len(hits) >= max_hits:
                 dbg.last_scan['reason'] = 'hit limit'
                 return hits, dbg.last_scan['bytes_scanned']
             index = buf.find(needle, index + 1)
-        prior = pos + len(data)
-        carry = buf[-(len(needle)-1):] if len(needle) > 1 else b''
     return hits, dbg.last_scan['bytes_scanned']
 
 
-# Accept printable Unicode text, exclude controls and unpaired surrogates.
-_UTF8 = re.compile(rb'[\x20-\x7e\x80-\xff]+')
-_UTF16 = re.compile(r'[^\x00-\x1f\x7f-\x9f\ud800-\udfff]+')
-_ASTRAL = re.compile(r'[\U00010000-\U0010ffff]')
+# Invalid bytes become surrogate escapes, so binary data ends a run without
+# moving the start address of the next valid string.
+_TEXT = re.compile(r'[^\x00-\x1f\x7f-\x9f\ud800-\udfff]+')
+_LATIN_RUN = re.compile(r'[\x20-\x7e]{4}')
 _NONZERO = re.compile(rb'[^\0]')
 
 
@@ -200,38 +219,71 @@ def image_strings(data, base, minimum, *, wide=False):
             yield base + start, text, encoding
 
 
-def strings(data, base, minimum=5, encoding='utf8', terminated=False):
+def _runs(data, base, minimum, encoding, terminated):
+    wide = encoding == 'utf16'
+    codec, errors = ('utf-16-le', 'surrogatepass') if wide else ('utf-8', 'surrogateescape')
+    partial_nul = wide and len(data) % 2 and data[-1] == 0
+    if wide and len(data) % 2:
+        data = data[:-1]
+    decoded = data.decode(codec, errors)
+    ascii_only = not wide and decoded.isascii()
+    previous, address = 0, base
+    for match in _TEXT.finditer(decoded):
+        if match.end() - match.start() < minimum:
+            continue
+        if (terminated and not decoded.startswith('\0', match.end())
+                and not (partial_nul and match.end() == len(decoded))):
+            continue
+        text = match.group()
+        if not text.isprintable() or not any(c.isalpha() for c in text):
+            continue
+        if ascii_only:
+            address = base + match.start()
+        else:
+            # Character indices count neither UTF-8 continuation bytes nor
+            # surrogate pairs. Advance in disjoint spans to keep work linear.
+            address += len(decoded[previous:match.start()].encode(codec, errors))
+            previous = match.start()
+        size = len(text) if ascii_only else len(text.encode(codec))
+        # Limit the display, not the byte range used for overlap accounting.
+        display = text[:4096] if wide else text
+        if not wide and size > 8192:
+            display = data[address-base:address-base+8192].decode('utf-8', 'ignore')
+        if len(display) >= minimum:
+            yield address, display, address + size + (2 if wide else 1)
+
+
+def _wide_runs(data, base, minimum):
+    # Scan both alignments. Adjacent terminators can make ordinary wide
+    # Latin text look like a second string of unrelated Unicode letters.
+    even = _runs(data, base, minimum, 'utf16', True)
+    odd = _runs(data[1:], base+1, minimum, 'utf16', True)
+    previous = None
+    for row in merge(even, odd, key=lambda r: r[2]):
+        if previous and row[2] == previous[2]+1 and abs(row[0]-previous[0]) == 1:
+            a, b = (_LATIN_RUN.search(r[1]) is not None for r in (previous, row))
+            if a != b:
+                previous = previous if a else row
+                continue
+        if previous:
+            yield previous
+        previous = row
+    # A final single zero byte may disambiguate the alignment, but it is
+    # never enough to report a terminated string until the next read.
+    if previous and previous[2] <= base + len(data):
+        yield previous
+
+
+def strings(data, base, minimum=5, encoding='utf8', terminated=False, *, after=None):
     if encoding not in ('utf8', 'utf16', 'both'):
         raise ValueError('Choose utf8, utf16 or both')
     if encoding in ('utf8', 'both'):
-        for match in _UTF8.finditer(data):
-            if match.end() - match.start() < minimum:
-                continue
-            if terminated and not data.startswith(b'\0', match.end()):
-                continue
-            try:
-                text = match.group()[:8192].decode('utf-8')
-            except UnicodeDecodeError:
-                continue
-            if len(text) >= minimum and text.isprintable() and any(c.isalpha() for c in text):
-                yield {'addr': hex(base+match.start()), 'text': text, 'encoding': 'utf8'}
+        for address, text, end in _runs(data, base, minimum, 'utf8', terminated):
+            if after is None or end > after:
+                yield {'addr': hex(address), 'text': text, 'encoding': 'utf8'}
     if encoding in ('utf16', 'both'):
-        # Scan each alignment independently. A bytewise pattern can consume a
-        # valid string on the opposite alignment, especially after a NUL.
-        for alignment in (0, 1):
-            end = len(data) - ((len(data)-alignment) % 2)
-            decoded = data[alignment:end].decode('utf-16-le', 'surrogatepass')
-            previous = extra = 0
-            for match in _UTF16.finditer(decoded):
-                if match.end() - match.start() < minimum or not decoded.startswith('\0', match.end()):
-                    continue
-                text = match.group()[:4096]
-                if not text.isprintable() or not any(c.isalpha() for c in text):
-                    continue
-                # Non-BMP code points consume a second UTF-16 code unit.
-                extra += sum(1 for _ in _ASTRAL.finditer(decoded, previous, match.start()))
-                previous = match.start()
-                address = base + alignment + 2*(previous+extra)
+        for address, text, end in _wide_runs(data, base, minimum):
+            if after is None or end > after:
                 yield {'addr': hex(address), 'text': text, 'encoding': 'utf16'}
 
 
@@ -240,21 +292,21 @@ def live_strings(dbg, minimum, budget, cancelled, encoding, address, size):
         raise ValueError('Minimum string length must be positive')
     if encoding not in ('utf8', 'utf16', 'both'):
         raise ValueError('Choose utf8, utf16 or both')
-    found, previous, carry = [], None, b''
+    found = []
     scope = 'live' if address is None else 'all'
-    for pos, data, base in chunks(dbg, budget, scope, address, size, cancelled):
-        if previous != pos:
-            carry = b''
-        buf = carry + data
-        for item in strings(buf, pos-len(carry), minimum, encoding, terminated=True):
+    source = chunks(dbg, budget, scope, address, size, cancelled)
+    # Room for 4096 non-BMP characters and a split code point/terminator.
+    overlap = 4 * 4096 + 8
+    for window, buf, pos, regions in _windows(source, overlap):
+        for item in strings(buf, window, minimum, encoding, terminated=True, after=pos):
             start = int(item['addr'], 16)
-            end = start + len(item['text'].encode('utf-16-le' if item['encoding']=='utf16' else 'utf-8'))
-            if end + (2 if item['encoding']=='utf16' else 1) <= pos:
+            if pos - window == overlap and start < window + 4:
+                # A clipped run has no verifiable start in this window.
                 continue
             found.append((start, item['text']))
+            base = _region_at(regions, start)
             dbg.last_scan['hits'].append({'region':hex(base), 'address':item['addr'], 'encoding':item['encoding']})
             if len(found) >= 4000:
                 dbg.last_scan['reason'] = 'hit limit'
                 return found
-        previous, carry = pos + len(data), buf[-8192:]
     return found

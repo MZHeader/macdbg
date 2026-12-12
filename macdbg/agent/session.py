@@ -287,10 +287,12 @@ class AgentSession:
             kind, bp_id = self.dbg.toggle_breakpoint_at(addr)
             return {"ok": True, "action": kind, "bp_id": bp_id}
         if cmd == "breakpoint_list":
+            from ..core.breakpoints import breakpoint_sites
             exclude = self._hidden_bp_ids() if args.get("hide_internal", True) else None
             rows = self.dbg.breakpoints(exclude)
             return {"ok": True, "breakpoints": [
-                {"id": i, "addr": a, "symbol": s, "commands": c, "enabled": en, "condition": cond}
+                {"id": i, "addr": a, "symbol": s, "commands": c, "enabled": en, "condition": cond,
+                 "locations": breakpoint_sites(self.dbg.target.FindBreakpointByID(i), self.dbg.target)}
                 for (i, a, s, c, en, cond) in rows
             ]}
         if cmd == "breakpoint_enable":
@@ -360,10 +362,10 @@ class AgentSession:
             ok = self.dbg.select_thread(thread_id)
             return {"ok": ok}
         if cmd == "modules":
-            rows = self.dbg.modules()
+            rows = self.dbg.modules(with_paths=True)
             return {"ok": True, "modules": [
-                {"name": name, "base": base, "size": size, "triple": triple}
-                for (name, base, size, triple) in rows
+                {"name": name, "base": base, "size": size, "triple": triple, "path": path}
+                for (name, base, size, triple, path) in rows
             ]}
         if cmd == "disasm":
             raw_addr = args.get("addr")
@@ -553,6 +555,7 @@ class AgentSession:
         p = d.process
         busy = busy or self._awaiting_event
         state = lldb.SBDebugger.StateAsCString(p.GetState()) if p and p.IsValid() else "none"
+        frame = d.frame() if state == 'stopped' and not busy else None
         finished = d.run.info if d.run and not busy and state == 'exited' else {}
         cloak = d.analysis_cloak.status()
         # During a resume the next event, not GetState(), determines whether
@@ -580,7 +583,9 @@ class AgentSession:
             "instruction_trace": d.instruction_trace.status(),
             "stop_at": d.launch_stop,
             "before_initializers": not busy and d.is_stopped_before_initializers(),
-            "pc": None if busy else self.dbg.pc(),
+            "pc": frame.GetThread().GetFrameAtIndex(0).GetPC() if frame else None,
+            "frame_index": frame.GetFrameID() if frame else None,
+            "frame_pc": frame.GetPC() if frame else None,
             "pending_decision": self._pending,
             "exit_watch": d.exit_watch.status(),
             "tracer_enabled": self.tracer.enabled,
@@ -640,7 +645,8 @@ class AgentSession:
             return {"ok": False, "error": "no stopped frame"}
         rows = collect_regs(frame, prev={}, read_mem=self.dbg.read_memory,
                              target=self.dbg.target)
-        return {"ok": True, "registers": [
+        return {"ok": True, "frame_index": frame.GetFrameID(), "frame_pc": frame.GetPC(),
+                "thread_id": frame.GetThread().GetThreadID(), "registers": [
             {"name": r.name, "value": r.value, "annotation": r.annotation} for r in rows
         ]}
 
@@ -649,15 +655,17 @@ class AgentSession:
             return {"ok": False, "error": "no target"}
         if not 1 <= count <= 4096:
             return {"ok": False, "error": "Choose 1 to 4096 instructions."}
-        pc = self.dbg.pc() or 0
-        center = pc if addr is None else addr
+        frame = self.dbg.frame() if self._process_stopped() else None
+        pc = frame.GetThread().GetFrameAtIndex(0).GetPC() if frame else 0
+        center = (frame.GetPC() if frame else 0) if addr is None else addr
         if not 0 < center < 1 << 64 or center % 4:
             return {"ok": False, "error": "Choose a 4-byte aligned ARM64 instruction address."}
         rows = disasm_around(self.dbg.target, pc, count=count, center=center,
                              bounds=self._function_bounds(center))
         if not any(r.addr == center for r in rows):
             return {"ok": False, "error": "No instruction at {:#x}.".format(center)}
-        return {"ok": True, "instructions": [
+        return {"ok": True, "pc": pc or None, "frame_pc": frame.GetPC() if frame else None,
+                "frame_index": frame.GetFrameID() if frame else None, "instructions": [
             {"addr": r.addr, "bytes": r.raw.hex(), "mnemonic": r.mnemonic,
              "operands": r.operands, "comment": r.comment, "is_pc": r.is_pc}
             for r in rows

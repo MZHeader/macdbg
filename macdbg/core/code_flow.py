@@ -1,8 +1,8 @@
 """Basic-block constant propagation. No guessed values cross a control boundary."""
 import re
 
-from .disasm import _branch_target, _first_hex_addr, _parse_adrp_imm
-from .arm64_operands import memory_access, register_value
+from .disasm import _adrp_page, _branch_target, _x_register
+from .arm64_operands import MASK, MEMORY_OPS, PAIR_OPS, memory_access, register_value
 
 
 def reference_candidates(rows, read_memory=None):
@@ -14,11 +14,15 @@ def reference_candidates(rows, read_memory=None):
             target = _branch_target(row['ops'])
             if target is not None: leaders.add(target)
     candidates = []
+    previous = None
     for row in rows:
         mn, ops, pc = row['mn'], row['ops'], row['addr']
-        if pc in leaders: values.clear()
+        if pc in leaders or (previous is not None and pc != previous + 4):
+            values.clear()
+        previous = pc
         fields = [f.strip() for f in ops.split(',')]
         destination = fields[0] if fields else ''
+        key = _x_register(destination)
         old = dict(values)
         new = None
         target = None
@@ -28,12 +32,9 @@ def reference_candidates(rows, read_memory=None):
         elif mn == 'adr':
             new = target = _branch_target(ops)
         elif mn == 'adrp':
-            absolute = re.fullmatch(r'\w+,\s*(0x[\da-fA-F]+)', ops)
-            new = int(absolute[1], 16) if absolute else None
-            relative = _parse_adrp_imm(ops)
-            if new is None and relative is not None: new = (pc & ~4095) + (relative << 12)
+            new = _adrp_page(pc, ops)
         elif mn in ('mov', 'movz', 'movn', 'movk') and len(fields) >= 2:
-            immediate = re.fullmatch(r'#?(0x[\da-fA-F]+|\d+|-\d+)', fields[1])
+            immediate = re.fullmatch(r'#?(-?(?:0x[\da-fA-F]+|\d+))', fields[1])
             shift = re.fullmatch(r'lsl\s*#?(0|16|32|48)', fields[2]) if len(fields) == 3 else None
             if len(fields) == 2 or shift:
                 if immediate:
@@ -52,37 +53,48 @@ def reference_candidates(rows, read_memory=None):
             shift = re.fullmatch(r'lsl\s*#?(\d+)', fields[3]) if len(fields) == 4 else None
             if left is not None and right is not None and (len(fields) == 3 or shift and int(shift[1]) <= 63):
                 if shift: right <<= int(shift[1])
-                new = target = left + right if mn == 'add' else left - right
-        elif mn in ('ldr', 'ldrsw'):
+                new = left + right if mn == 'add' else left - right
+                target = new & (0xffffffff if destination.startswith('w') else MASK)
+        elif mn in MEMORY_OPS:
             access = memory_access(mn, ops, old)
+            count = 2 if mn in PAIR_OPS else 1
+            destinations = [_x_register(f) for f in fields[:count]]
+            if mn.startswith('ld'):
+                for name in destinations:
+                    values.pop(name, None)
             if access:
-                target = int(access['address'], 16); kind = 'inferred memory reference'
-                if read_memory and access['size'] in (4, 8) and destination.startswith(('x', 'w')):
-                    data = read_memory(target, access['size'])
-                    if len(data) == access['size']:
-                        new = int.from_bytes(data, 'little', signed=mn == 'ldrsw')
+                base = int(access['address'], 16)
+                width = access['size'] // count
+                for i in range(count):
+                    candidates.append({**row, 'target': (base + i*width) & MASK,
+                                       'kind': 'inferred memory reference'})
+                if (read_memory and access['access'] == 'read' and count == 1
+                        and width in (4, 8) and key):
+                    data = read_memory(base, width)
+                    if len(data) == width:
+                        new = int.from_bytes(data, 'little', signed=mn.endswith('sw'))
+            # Post-indexing updates the base only after the access. Pre-indexing
+            # uses the updated address for the access and the subsequent code.
+            writeback = re.search(r'\[(\w+)[^\]]*\](!|,\s*#?(-?(?:0x[\da-fA-F]+|\d+)))$', ops)
+            if writeback:
+                base_key = _x_register(writeback[1])
+                if base_key in old:
+                    values.pop(base_key, None)
+                    if access and base_key not in destinations:
+                        values[base_key] = ((old[base_key] + int(writeback[3], 0)) & MASK
+                                            if writeback[3] else base)
         elif mn in ('br', 'blr'):
             target = register_value(old, destination); kind = 'inferred indirect target from current bytes'
         if target is not None:
-            candidates.append({**row, 'target': target & ((1 << 64) - 1), 'kind': kind})
+            candidates.append({**row, 'target': target & MASK, 'kind': kind})
         # Unknown destination writes invalidate the complete x/w alias. Stores,
         # comparisons and hints do not write their first operand.
-        key = 'x' + destination[1:] if re.fullmatch(r'[wx]\d+', destination) else destination
         no_write = (mn.startswith(('st', 'b', 'ret', 'cmp', 'cmn', 'tst')) or mn in ('nop', 'prfm', 'dmb', 'dsb', 'isb'))
         if key in values and not no_write: values.pop(key)
-        if new is not None and re.fullmatch(r'[wx]\d+', destination):
-            values[key] = new & ((1 << (32 if destination[0] == 'w' else 64)) - 1)
-        # Pair loads also overwrite the second register; writeback overwrites
-        # the base. Dropping it is safer than attempting every addressing mode.
-        if mn.startswith('ldp') and len(fields) > 1:
-            values.pop('x' + fields[1][1:] if fields[1].startswith('w') else fields[1], None)
-        writeback = re.search(r'\[(\w+)[^\]]*\](?:!|,)', ops)
-        if writeback: values.pop(writeback[1], None)
-        supported = {'adr', 'adrp', 'mov', 'movz', 'movk', 'movn', 'add', 'sub', 'ldr', 'ldrsw',
-                     'str', 'strb', 'strh', 'stur', 'sturb', 'sturh', 'stp', 'stnp',
-                     'nop', 'cmp', 'cmn', 'tst', 'prfm', 'dmb', 'dsb', 'isb'}
-        if mn not in supported:
-            values.clear()
-        if mn.startswith(('b', 'ret', 'svc', 'hvc', 'smc', 'brk')) or mn in ('cbz', 'cbnz', 'tbz', 'tbnz'):
+        if new is not None and key:
+            values[key] = new & (0xffffffff if destination.startswith('w') else MASK)
+        if mn not in MEMORY_OPS and mn not in (
+                'adr', 'adrp', 'mov', 'movz', 'movk', 'movn', 'add', 'sub',
+                'nop', 'cmp', 'cmn', 'tst', 'prfm', 'dmb', 'dsb', 'isb'):
             values.clear()
     return candidates

@@ -81,10 +81,34 @@
   }
   function selectionFocus(selection, anchor) {
     const end = selection.addr + selection.size - 1;
-    return anchor === end ? selection.addr : end;
+    return anchor > selection.addr ? selection.addr : end;
+  }
+  function typedSelection(rows, base, focus, anchor=null, step=0) {
+    // UTF-16 rows can span either two or four bytes. Use the row bounds for
+    // clicks, shift-selection and arrow keys so a selection never splits one.
+    const index=rows.findIndex(r=>r.offset<=focus-base && focus-base<r.offset+r.size);
+    if(index<0)return null;
+    const to=rows[Math.max(0,Math.min(rows.length-1,index+step))];
+    const from=anchor==null ? to : rows.find(r=>r.offset===anchor-base);
+    if(!from)return null;
+    const start=Math.min(from.offset,to.offset);
+    return {addr:base+start,size:Math.max(from.offset+from.size,to.offset+to.size)-start,
+            anchor:base+from.offset,focus:base+to.offset};
   }
   function matchesDump(model, request, result) {
     return model.request === request && result?.addr === model.addr;
+  }
+  function followDestination(next, activeSlot, token, previous) {
+    const addr=next.memory?.follow;
+    if (!Number.isSafeInteger(addr) || addr<0 || addr===previous) return null;
+    // Search and restore events are untagged. A tab navigation belongs only
+    // to the slot and request that initiated it.
+    if ((next.follow_slot!=null || next.follow_token!=null) &&
+        (next.follow_slot!==activeSlot || next.follow_token!==token)) return null;
+    return addr;
+  }
+  function pageKey(state, module, input) {
+    return JSON.stringify([state.run_id,state.stop_id,state.thread_id,state.frame_index,state.pc,module,input]);
   }
   function pointerAt(dump, address) {
     if (!dump) return null;
@@ -166,6 +190,14 @@
   }
   function encodeUtf16(text) {
     const bytes=[];for(let i=0;i<text.length;i++){const value=text.charCodeAt(i);bytes.push(value&255,value>>8);}return bytes;
+  }
+  function decodeUtf16Edit(bytes) {
+    // A text input cannot preserve newlines, an unpaired surrogate or a
+    // hidden NUL. Let the editor fall back to exact bytes in those cases.
+    try {
+      const text=new TextDecoder('utf-16le',{fatal:true,ignoreBOM:true}).decode(Uint8Array.from(bytes));
+      return /[\0\r\n]/.test(text) ? null : text;
+    } catch { return null; }
   }
   function matches(e,binding) {
     const actual=keyName(e);
@@ -272,7 +304,7 @@
       return (alternate?' block-alt':'')+(padding?' padding-insn':'');
     });
   }
-  const api={stopSummary,navigationTrail,registerGroups,codeStyles,traceCalls,traceResult,matchesTraceResult,zoomShortcut,zoomLevel,bindings,ACTION_INFO,DEFAULT_KEYS,X64_KEYS,hex,parseHex,range,historyPush,historyRegisters,pointerAt,operandAddress,selectionFocus,matchesDump,typed,keyName,matches,encodeUtf16};
+  const api={stopSummary,navigationTrail,registerGroups,codeStyles,traceCalls,traceResult,matchesTraceResult,zoomShortcut,zoomLevel,bindings,ACTION_INFO,DEFAULT_KEYS,X64_KEYS,hex,parseHex,range,historyPush,historyRegisters,pointerAt,operandAddress,selectionFocus,typedSelection,matchesDump,followDestination,pageKey,typed,keyName,matches,encodeUtf16,decodeUtf16Edit};
   if (typeof module!=='undefined' && module.exports) module.exports=api;
   else root.MacdbgWorkspaceModel=api;
 })(typeof window!=='undefined'?window:globalThis);

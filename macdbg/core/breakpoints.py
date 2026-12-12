@@ -4,6 +4,25 @@ import re
 import subprocess
 
 
+def breakpoint_sites(bp, target):
+    """All loaded locations of one logical LLDB breakpoint."""
+    import lldb
+    sites = []
+    for loc in bp:
+        address = loc.GetLoadAddress()
+        if address == lldb.LLDB_INVALID_ADDRESS:
+            continue
+        module = loc.GetAddress().GetModule()
+        label = hex(address)
+        if module.IsValid():
+            base = module.GetObjectFileHeaderAddress().GetLoadAddress(target)
+            if base <= address:
+                label = f'{module.GetFileSpec().GetFilename()}+{address-base:#x}'
+        sites.append(dict(addr=address, label=label, id=loc.GetID(),
+                          enabled=bp.IsEnabled() and loc.IsEnabled(), resolved=loc.IsResolved()))
+    return sites
+
+
 def hook_status(bp, name):
     """Report installed sites separately from LLDB's logical locations."""
     if not bp.IsValid():

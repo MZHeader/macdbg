@@ -2,14 +2,18 @@
 import re
 
 
+class UnknownSymbol(ValueError):
+    """A symbolic name that may resolve when another image loads."""
+
+
 def resolve(debugger, expression, *, frame=None):
     text = str(expression).strip()
     if not text:
         raise ValueError("Enter an address, symbol, or register.")
     offset = 0
-    suffix = re.search(r"\s*([+-])\s*(0x[0-9a-fA-F]+|\d+)$", text)
+    suffix = re.search(r"\s*([+-])\s*(0[xX][0-9a-fA-F]+|\d+)$", text)
     if suffix and suffix.start() > 0:
-        offset = int(suffix[2], 0) * (-1 if suffix[1] == "-" else 1)
+        offset = int(suffix[2], 16 if suffix[2].lower().startswith('0x') else 10) * (-1 if suffix[1] == "-" else 1)
         text = text[:suffix.start()].strip()
     try:
         address = int(text, 0)
@@ -17,7 +21,7 @@ def resolve(debugger, expression, *, frame=None):
     except ValueError:
         if frame is None:
             frame = debugger.frame()
-        token = text.lstrip("$").lower()
+        token = text.removeprefix("$").lower()
         if frame and re.fullmatch(r"(?:[wx](?:[12]?\d|30|zr)|w?sp|fp|lr|pc)", token):
             from .registers import read_unsigned
             value = read_unsigned(frame, token)
@@ -37,8 +41,9 @@ def resolve(debugger, expression, *, frame=None):
             for contexts in (target.FindFunctions(name), target.FindSymbols(name)):
                 for index in range(contexts.GetSize()):
                     context = contexts.GetContextAtIndex(index)
-                    module = context.GetModule().GetFileSpec().GetFilename() or ""
-                    if module_name and module != module_name:
+                    spec = context.GetModule().GetFileSpec()
+                    module = spec.GetFilename() or ""
+                    if module_name and module_name not in (module, str(spec)):
                         continue
                     function = context.GetFunction()
                     symbol = context.GetSymbol()
@@ -55,5 +60,7 @@ def resolve(debugger, expression, *, frame=None):
             raise ValueError("Address is outside the 64-bit address space.")
         result.setdefault(address, {"addr": hex(address), "label": label})
     if not result:
-        raise ValueError("No match. Use a symbol, $register, or address with an optional +/- offset.")
+        if offset or text.startswith('$') or re.match(r'^[+-]?\d', text):
+            raise ValueError("Invalid register, address or unresolved offset.")
+        raise UnknownSymbol("No match. Use a symbol, $register, or address with an optional +/- offset.")
     return list(result.values())

@@ -5,6 +5,12 @@ Unknown modes return no access; a guessed address must never become trace eviden
 import re
 
 MASK = (1 << 64) - 1
+PAIR_OPS = {'ldp', 'ldpsw', 'ldnp', 'stp', 'stnp'}
+MEMORY_OPS = PAIR_OPS | {
+    'ldr', 'ldrb', 'ldrh', 'ldrsb', 'ldrsh', 'ldrsw',
+    'ldur', 'ldurb', 'ldurh', 'ldursb', 'ldursh', 'ldursw',
+    'str', 'strb', 'strh', 'stur', 'sturb', 'sturh',
+}
 
 
 def integer(text):
@@ -31,11 +37,7 @@ def memory_access(mnemonic, operands, registers):
     Exclusive/atomic/SVE operations are intentionally not treated as ordinary
     stores: a write may fail, or touch a predicate-dependent range.
     """
-    names = {'ldr', 'ldrb', 'ldrh', 'ldrsb', 'ldrsh', 'ldrsw',
-             'ldur', 'ldurb', 'ldurh', 'ldursb', 'ldursh', 'ldursw',
-             'str', 'strb', 'strh', 'stur', 'sturb', 'sturh',
-             'ldp', 'ldpsw', 'ldnp', 'stp', 'stnp'}
-    if mnemonic not in names:
+    if mnemonic not in MEMORY_OPS:
         return None
     first = operands.split(',')[0].strip()
     if not re.fullmatch(r'(?:[xwqdsbh]\d+|[xw]zr|fp|lr)', first):
@@ -44,7 +46,7 @@ def memory_access(mnemonic, operands, registers):
     if mnemonic.endswith('b'): width = 1
     elif mnemonic.endswith('h'): width = 2
     elif mnemonic.endswith('sw'): width = 4
-    if mnemonic in ('ldp', 'ldpsw', 'ldnp', 'stp', 'stnp'): width *= 2
+    if mnemonic in PAIR_OPS: width *= 2
     match = re.search(r'\[(x\d+|sp|fp|lr)([^\]]*)\]', operands)
     if not match:
         literal = re.fullmatch(r'\w+,\s*(0x[\da-fA-F]+)', operands)

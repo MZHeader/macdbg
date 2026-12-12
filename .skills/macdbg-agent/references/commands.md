@@ -22,10 +22,10 @@ See [Investigations](../../../docs/investigations.md) for comparison, notes exch
 | Command | Arguments / result |
 | --- | --- |
 | `registers` | Each row has `name`, `value` and `annotation`. Integer values are hex strings. Floating-point aliases use LLDB's display format. SIMD vectors show 16 hex bytes in LLDB byte order. |
-| `threads` | `threads[]`: `tid`, `index`, `name`, `pc`, `function`. |
+| `threads` | Each row gives `tid`, LLDB's thread number in `index`, `name`, `pc` and `function`. |
 | `select_thread` | `{"thread_id":1234}`; use `tid`, not the display index. |
 | `backtrace` | `frames[]`: `index`, `pc`, `function`, `module`. |
-| `modules` | `modules[]`: `name`, `base`, `size`, `triple`. |
+| `modules` | Each row gives `name`, `path`, image header load address in `base`, sum of loaded section sizes in `size`, and `triple`. |
 | `disasm` | `{"addr":"0x100004000","count":32}` → `instructions[]`. Omit the address for the current PC. Use a 4-byte aligned address and a count of 1–4096. The window stays inside the containing function or section when resolved. |
 | `read_memory` | `{"addr":"0x100004000","size":64}` → `hex`, `bytes_read`, `complete`, optional `ascii`. Read 1 byte to 16 MiB per request while stopped. |
 | `write_memory` | `{"addr":"0x100004000","hex":"00000000"}`. Changes live memory; restart reloads the binary. |
@@ -40,6 +40,10 @@ See [Investigations](../../../docs/investigations.md) for comparison, notes exch
 After stepping out of a decoder, inspect `registers`, then read the returned
 buffer using its pointer and a verified length. Memory reads can be short;
 check the returned hex length before treating a buffer as complete.
+
+While stopped, `status.pc` is the live PC of the selected thread. After an LLDB
+frame selection, `frame_index` and `frame_pc` on `status`, `registers` and `disasm`
+identify the inspected frame. Unwinding can leave some registers unavailable.
 
 At a call, `x0`–`x7` show the current integer and pointer registers. They do
 not establish a function's signature or argument count. Pointer hints follow
@@ -60,9 +64,11 @@ requesting a backtrace. An empty frame list alone does not prove the process exi
 ./agent.sh cmd SESSION breakpoint_delete --json '{"bp_id":3}'
 ```
 
-`breakpoint_toggle` returns `action` and `bp_id`; calling it again removes the
-breakpoint at that address. `breakpoint_list.breakpoints[]` uses `id`, `addr`,
-`symbol`, `enabled`, `condition`, and `commands`. `breakpoint_commands` takes
+`breakpoint_toggle` returns `action` and `bp_id`. Calling it again removes a
+single-location breakpoint. In `breakpoint_list.breakpoints[]`, inspect
+`locations` for individual addresses, enabled states and resolution. Use
+`breakpoint_delete` with the logical ID to remove all locations together.
+`breakpoint_commands` takes
 `{"bp_id":3,"commands":["register read x0"]}`.
 Internal defense/tracer IDs are hidden by default and reject structured edits.
 Manage their owner with `defense_disable` / `tracer_disable` instead.

@@ -10,7 +10,7 @@ import threading
 import time
 import traceback
 from concurrent.futures import Future, TimeoutError as FutureTimeout
-from collections import deque
+from collections import Counter, deque
 from typing import Dict, List, Optional
 
 import lldb
@@ -384,6 +384,15 @@ class Engine:
     def _build_state(self, disasm_center: Optional[int] = None) -> dict:
         dbg = self.dbg
         frame = dbg.frame()
+        # A console frame selection is a view change. Keep live execution and
+        # stop attribution on frame zero, just like Inspect frame in the GUI.
+        if frame and frame.GetFrameID() != 0:
+            thread = frame.GetThread()
+            self._view_frame = ((dbg.process.GetProcessID(), dbg.process.GetStopID(),
+                                 str(thread.GetThreadID())), frame.GetFrameID())
+            self._disasm_follow = frame.GetPC()
+            thread.SetSelectedFrame(0)
+            frame = thread.GetFrameAtIndex(0)
         pc = dbg.pc() or 0
         sp = dbg.sp() or 0
         running = bool(dbg.process and dbg.process.IsValid()
@@ -404,6 +413,7 @@ class Engine:
                 state['frame_index'] = index
             else:
                 self._view_frame = None
+                self._disasm_follow = None
         from macdbg.core.session_controller import describe_stop
         dbg.record_visible_stop()
         state['instruction_trace'] = dbg.instruction_trace.status()
@@ -425,6 +435,8 @@ class Engine:
             state["exited_before_entry"] = bool(dbg.run and dbg.run.info.get('exited_before_entry'))
 
         center = disasm_center if disasm_center is not None else self._disasm_follow
+        if state['process_state'] == 'stopped':
+            state['breakpoint_details'] = self.workspace.breakpoints()
         state['code_location'] = None
         state['note_count'] = (dbg.state.note_count('comment') + dbg.state.note_count('bookmark')
                                if dbg.state else 0)
@@ -438,7 +450,11 @@ class Engine:
                 for row in investigation.notes(dbg)['notes']:
                     if row['address'] and row['kind'] == 'comment':
                         comments[int(row['address'], 16)] = row['text']
-            bp_addrs = self._user_bp_addrs()
+            bp_addrs = {}
+            for bp in state.get('breakpoint_details', {}).get('rows', []):
+                for site in bp['locations']:
+                    addr = site['addr']
+                    bp_addrs[addr] = site['enabled'] or bp_addrs.get(addr, False)
             for r in rows:
                 if comments:
                     c = comments.get(r.addr)
@@ -468,7 +484,7 @@ class Engine:
         # The visible memory and stack panes fetch their own ranges through
         # Workspace.dump. Never read hidden tabs while building a stop event.
         follow = self._mem_follow if self._mem_follow is not None else pc
-        state["memory"] = {"follow": follow, "width": self._memory_width} if follow else None
+        state["memory"] = {"follow": follow, "width": self._memory_width} if follow or self._mem_follow is not None else None
         if (follow and follow in self._search_hits and self._search_last
                 and state['process_state'] == 'stopped'
                 and dbg.read_memory(follow, len(self._search_last)) == self._search_last):
@@ -479,9 +495,11 @@ class Engine:
         state["threads"] = [
             [str(tid), idx, name, "{:#x}".format(tpc), fn or ""]
             for tid, idx, name, tpc, fn in dbg.threads()] if frame else []
+        modules = dbg.modules(with_paths=True)
+        names = Counter(row[0] for row in modules)
         state["modules"] = [
-            [name or "", "{:#x}".format(b), "{:#x}".format(sz), triple or ""]
-            for name, b, sz, triple in dbg.modules()]
+            [name, hex(base), hex(size), triple, path if names[name] > 1 else '']
+            for name, base, size, triple, path in modules]
         state["backtrace"] = [
             [idx, "{:#x}".format(fpc), fn or "", mod or ""]
             for idx, fpc, fn, mod in dbg.backtrace()] if frame else []
@@ -498,7 +516,6 @@ class Engine:
                             if dbg.state else [])
         state['edit_history'] = self.workspace.history()
         if state['process_state']=='stopped':
-            state['breakpoint_details'] = self.workspace.breakpoints()
             state['instruction_info'] = self.workspace.code.info(pc, allow_live=not self._view_frame) if pc else None
         state["trace_status"] = self._trace_status()
         return state
@@ -727,14 +744,6 @@ class Engine:
             self._add_trace(hit.category, hit.call, hit.details)
 
     # ---- hidden bp / user bp maps --------------------------------------------
-    def _user_bp_addrs(self) -> Dict[int, bool]:
-        out: Dict[int, bool] = {}
-        for _id, addr, _d, _n, en, _c in self.dbg.breakpoints(
-                exclude_ids=self._hidden_bp_ids()):
-            if addr:
-                out[addr] = en or out.get(addr, False)
-        return out
-
     def _hidden_bp_ids(self) -> set:
         ids = self.tracer.hidden_ids()
         ids.update(self.dbg.exit_watch.ids)
@@ -973,7 +982,7 @@ class Engine:
     def _c_toggle_bp(self, a):
         addr = self._addr(a) if a.get("addr") is not None else self.dbg.pc()
         if not addr:
-            return
+            raise ValueError('Choose a valid instruction address.')
         hidden = self._hidden_bp_ids()
         if self.dbg.target:
             for index in range(self.dbg.target.GetNumBreakpoints()):
@@ -1008,14 +1017,23 @@ class Engine:
     # -- navigation
     def _c_follow_mem(self, a):
         addr = self._addr(a)
-        if addr is None:
-            return
+        if addr is None or not 0 <= addr <= (1 << 53) - 1:
+            raise ValueError('Choose an exact memory address.')
+        self._check_view_context(a)
         self._mem_follow = addr
-        self._emit_state()
+        self._emit({**self._build_state(), 'follow_slot': a.get('slot'), 'follow_token': a.get('token')})
 
-    def _c_resolve_address(self, a):
-        from macdbg.core.address import resolve
-        frame = None
+    def _check_view_context(self, args):
+        self.workspace.stopped()
+        process = self.dbg.process
+        context = dict(run_id=self.dbg.run.id if self.dbg.run else None,
+                       stop_id=process.GetStopID(),
+                       thread_id=str(process.GetSelectedThread().GetThreadID()),
+                       frame_index=self._view_frame[1] if self._view_frame else 0)
+        if any(args.get(key, value) != value for key, value in context.items()):
+            raise ValueError('The run, stop, thread or frame changed. Try again.')
+
+    def _inspected_frame(self):
         if self._view_frame:
             key, index = self._view_frame
             process = self.dbg.process
@@ -1023,30 +1041,41 @@ class Engine:
             if key != (process.GetProcessID(), process.GetStopID(), str(thread.GetThreadID())):
                 raise ValueError('The inspected frame changed.')
             frame = thread.GetFrameAtIndex(index)
-        return resolve(self.dbg, a.get("expression", ""), frame=frame)
+            if not frame.IsValid():
+                raise ValueError('The inspected frame is no longer available.')
+            return frame
+        return None
+
+    def _c_resolve_address(self, a):
+        from macdbg.core.address import resolve
+        return resolve(self.dbg, a.get("expression", ""), frame=self._inspected_frame())
 
     def _c_follow_disasm(self, a):
         addr = self._addr(a)
-        if addr is None:
-            return
+        self._check_view_context(a)
+        if (not addr or addr % 4 or not 0 < addr < 1 << 53 or
+                not disasm_around(self.dbg.target, addr, count=1)):
+            raise ValueError('Choose a readable, 4-byte aligned instruction address.')
         self._disasm_follow = addr
         self._emit_state()
 
     def _c_restore_view(self, a):
         """Restore browsing only. Never select an execution thread or change PC."""
-        self.workspace.stopped()
-        if (not self.dbg.run or a.get('run_id') != self.dbg.run.id
-                or a.get('stop_id') != self.dbg.process.GetStopID()):
-            raise ValueError('This location belongs to a different run or stop')
+        if 'run_id' not in a or 'stop_id' not in a:
+            raise ValueError('Missing run or stop for this location.')
+        self._check_view_context(a)
         center, memory = a.get('center'), a.get('memory')
-        if any(v is not None and (type(v) is not int or not 0 < v < (1 << 64))
-               for v in (center, memory)):
+        if ((center is not None and (type(center) is not int or not 0 < center < 1 << 53 or center % 4))
+                or (memory is not None and (type(memory) is not int or not 0 <= memory < 1 << 53))):
             raise ValueError('Invalid navigation address')
         self._disasm_follow, self._mem_follow = center, memory
         self._emit({**self._build_state(), 'restore_token':a['token']})
         return {'restored':True}
 
     def _c_snap_pc(self, a):
+        frame = self.dbg.frame()
+        if frame and frame.GetFrameID() != 0:
+            frame.GetThread().SetSelectedFrame(0)
         self._view_frame = None
         self._disasm_follow = None
         self._emit_state()
@@ -1098,9 +1127,13 @@ class Engine:
             raise ValueError('Wait for the next stop before editing.')
         if self._view_frame and action in ('edit_register', 'undo'):
             raise ValueError('Return to frame 0 to edit live registers')
-        if action == 'instruction':
-            a = {**a, 'allow_live': not self._view_frame}
-        result = self.workspace.command(action,{k:v for k,v in a.items() if k!='action'})
+        viewing = action in ('instruction', 'graph', 'references', 'dump')
+        frame = self._inspected_frame() if viewing else None
+        editing = action in ('edit_register', 'undo')
+        previous_pc = self.dbg.pc() if editing else None
+        result = self.workspace.command(action, {k:v for k,v in a.items() if k!='action'}, frame=frame)
+        if editing and previous_pc != self.dbg.pc():
+            self._disasm_follow = None
         if action not in ('appearance','preferences','symbols','references','instruction','graph','dump','breakpoints','edit_history','save_launch','remove_launch'):
             self._emit_state()
         return result
@@ -1792,7 +1825,14 @@ class Engine:
             return
         elif cl in self._DELALL:
             self.dbg.handle_command("breakpoint delete -f")
+        inspected = self._inspected_frame()
+        if inspected:
+            inspected.GetThread().SetSelectedFrame(inspected.GetFrameID())
         ok, out, err = self.dbg.handle_command(cmd)
+        if inspected:
+            # _build_state will adopt the frame the console left selected.
+            self._view_frame = None
+            self._disasm_follow = None
         if out:
             self._console(out)
         if err:
@@ -2100,7 +2140,8 @@ Engine._COMMANDS = {
 }
 Engine._SYNC = {"complete", "list_processes", "resolve_address", "trace_export", 'analysis', 'defense', 'view_options', 'workspace', 'write_mem', 'write_reg'}
 Engine._SYNC.update(('instruction_trace', 'instruction_trace_run', 'inspect_context', 'comment', 'restore_view'))
-Engine._SYNC.update(('debug_child', 'open_target', 'attach', 'flip_flag', 'set_pc'))
+Engine._SYNC.update(('debug_child', 'open_target', 'attach', 'flip_flag', 'set_pc', 'toggle_bp',
+                     'follow_disasm', 'follow_mem'))
 Engine._DEFENSE_TOGGLES = {
     "pause_on_exit": Engine._t_pause_on_exit,
     "auto_clock": Engine._t_auto_clock,

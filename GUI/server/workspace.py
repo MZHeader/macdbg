@@ -12,8 +12,8 @@ import tempfile
 import lldb
 
 from macdbg.core import state as state_store
-from macdbg.core.address import resolve
-from macdbg.core.breakpoints import validate_hardware_capacity, hardware_breakpoint_capacity, hardware_usage
+from macdbg.core.address import UnknownSymbol, resolve
+from macdbg.core.breakpoints import breakpoint_sites, validate_hardware_capacity, hardware_breakpoint_capacity, hardware_usage
 from macdbg.core.code_navigation import CodeNavigation
 from macdbg.core.registers import edit_bytes, integer_bits, register_bytes
 
@@ -147,12 +147,12 @@ class Workspace:
         if self.dbg.in_user_step() or self.dbg.instruction_trace.run:
             raise ValueError('Wait for the current step or pause automatic tracing first')
 
-    def address(self,expression):
-        found = resolve(self.dbg,expression)
+    def address(self, expression, *, frame=None):
+        found = resolve(self.dbg, expression, frame=frame)
         if len(found)!=1: raise ValueError('Ambiguous address; select a specific symbol or numeric address')
         return int(found[0]['addr'],16)
 
-    def command(self,action,args):
+    def command(self, action, args, *, frame=None):
         if action == 'appearance':
             self.preferences.data['appearance'].update(self.preferences.appearance(args))
             self.preferences.save()
@@ -187,15 +187,22 @@ class Workspace:
                 self.edits.clear()
                 self.save()
             return result
-        if action=='instruction':
-            from .snapshot import code_location
-            address = self.address(args['address'])
-            return {**self.code.info(address, allow_live=args.get('allow_live', True)),
-                    'location':code_location(self.dbg, address)}
-        if action=='graph': return self.code.graph(self.address(args['address']),int(args.get('limit',1024)),int(args.get('offset',0)))
+        if action in ('instruction', 'graph', 'references', 'dump'):
+            address = self.address(args['address'], frame=frame)
+            if action == 'dump':
+                return self.dump(address, int(args.get('size', 512)))
+            if action == 'instruction':
+                from .snapshot import code_location
+                return {**self.code.info(address, allow_live=frame is None),
+                        'location': code_location(self.dbg, address)}
+            offset = int(args.get('offset', 0))
+            if action == 'graph':
+                return self.code.graph(address, int(args.get('limit', 1024)), offset,
+                                       allow_live=frame is None)
+            if 'expected_address' in args and int(args['expected_address'], 0) != address:
+                raise ValueError('The reference address changed. Start a new search.')
+            return {**self.code.references(address, args.get('module'), offset), 'address': hex(address)}
         if action=='symbols': return self.code.symbols(str(args.get('query','')),args.get('module'),int(args.get('offset',0)))
-        if action=='references': return self.code.references(self.address(args['address']),args.get('module'),int(args.get('offset',0)))
-        if action=='dump': return self.dump(self.address(args['address']),int(args.get('size',512)))
         if action=='breakpoints': return self.breakpoints()
         if action=='breakpoints_clear':
             for row in self.breakpoints()['rows']: self.dbg.delete_breakpoint(row['id'])
@@ -274,13 +281,7 @@ class Workspace:
         if not target: return {'rows':[],'watchpoints':[]}
         for bp in target.breakpoint_iter():
             if bp.GetID() in self.hidden_ids(): continue
-            locations = []
-            for loc in bp:
-                address = loc.GetLoadAddress()
-                if address==lldb.LLDB_INVALID_ADDRESS: continue
-                module = loc.GetAddress().GetModule()
-                base = module.GetObjectFileHeaderAddress().GetLoadAddress(target) if module.IsValid() else address
-                locations.append({'addr':address,'label':('{}+{:#x}'.format(module.GetFileSpec().GetFilename(),address-base) if module.IsValid() else hex(address))})
+            locations = breakpoint_sites(bp, target)
             rows.append({'id':bp.GetID(),'kind':'hardware' if bp.IsHardware() else 'software',
                 'enabled':bp.IsEnabled(),'hits':bp.GetHitCount(),'ignore':bp.GetIgnoreCount(),
                 'condition':bp.GetCondition() or '', 'commands':self.dbg.bp_commands(bp.GetID()),
@@ -321,7 +322,7 @@ class Workspace:
             if not expression or len(expression)>4096 or '\n' in expression: raise ValueError('Enter an address or symbol')
             try:
                 address = self.address(expression)
-            except ValueError:
+            except UnknownSymbol:
                 if not re.fullmatch(r'[\w.$:!+-]+',expression): raise
                 module,separator,symbol = expression.partition('!')
                 if not separator: symbol,module = expression,''
@@ -334,6 +335,9 @@ class Workspace:
                     raise RuntimeError(result.GetError() or 'Could not create breakpoint')
                 bp = created[0]
             else:
+                error = self.dbg._instruction_address_error(address)
+                if error:
+                    raise ValueError(error)
                 if kind=='hardware' or self.dbg.analysis_cloak.enabled:
                     bp = self.dbg.create_hardware_breakpoint_by_address(address)
                 else:

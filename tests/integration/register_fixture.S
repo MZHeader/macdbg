@@ -59,6 +59,15 @@ _reg_half:
 .globl _reg_pointer
 _reg_pointer:
     ldr x12, [x2]
+    mov x14, #-128
+    str x14, [sp, #56]
+.globl _reg_signed
+_reg_signed:
+    ldrsb x12, [sp, #56]
+    ldrsh w12, [sp, #56]
+    ldpsw x12, x13, [sp, #56]
+    ldrsw x12, Lsigned
+    adr x12, Lsigned
     mov x1, x3
 .globl _reg_named
 _reg_named:
@@ -69,6 +78,9 @@ _reg_named:
 .globl _inspect_noop
 _inspect_noop:
     ret
+.p2align 2
+Lsigned:
+    .long 0xffbbccdd
 .data
 .align 3
 .globl _text_reg

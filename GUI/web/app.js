@@ -131,12 +131,12 @@
       stringRows = [];
       renderStrings([]);
     }
-    if (lastState && (lastState.run_id !== st.run_id || lastState.thread_id !== st.thread_id || lastState.frame_index !== st.frame_index)) selDisasm = st.disasm_center ?? null;
+    if (lastState && (lastState.run_id !== st.run_id || lastState.thread_id !== st.thread_id || lastState.frame_index !== st.frame_index || lastState.pc !== st.pc)) selDisasm = st.disasm_center ?? null;
     else if (st.disasm_center != null && (!lastState || st.disasm_center !== lastState.disasm_center)) selDisasm=st.disasm_center;
     else if (lastState && (lastState.stop_id !== st.stop_id || (lastState.disasm_center != null && st.disasm_center == null))) selDisasm=null;
     if (!st.pending_decision || lastState?.process_id !== st.process_id) pendingPrompt = null;
     lastState = st;
-    const key=[st.run_id,st.stop_id,st.thread_id,st.disasm_center].join('/');
+    const key=[st.run_id,st.stop_id,st.thread_id,st.frame_index,st.pc,st.disasm_center].join('/');
     const sameLocation=previousLocation===key;
     previousLocation=key;
     renderDisasm(st, sameLocation);
@@ -311,8 +311,8 @@
     $$('#th-table [data-select-thread]').forEach(b=>b.onclick=()=>inspectContext(b.dataset.selectThread));
   }
   function renderModules(rows) {
-    tbl('mod-table', ['name', 'base', 'size', 'triple'],
-      rows.map(r => `<tr data-addr="${esc(r[1])}"><td class="c-sym">${esc(r[0])}</td>`
+    tbl('mod-table', ['name', 'image base', 'section bytes', 'triple'],
+      rows.map(r => `<tr data-addr="${esc(r[1])}"><td class="c-sym">${esc(r[4]||r[0])}</td>`
         + `<td class="c-addr">${esc(r[1])}</td><td class="c-dim">${esc(r[2])}</td>`
         + `<td class="c-dim">${esc(r[3])}</td></tr>`).join(''), 'no modules');
   }

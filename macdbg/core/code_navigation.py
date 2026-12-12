@@ -4,9 +4,9 @@ import os
 
 import lldb
 
-from .disasm import DisasmRow, _branch_target, _evaluate_condition
+from .disasm import DisasmRow, _adrp_page, _branch_target, _evaluate_condition
 from .code_flow import reference_candidates
-from .arm64_operands import memory_access
+from .arm64_operands import PAIR_OPS, memory_access
 from .pointer_preview import preview_address
 from .registers import read_unsigned
 
@@ -28,7 +28,7 @@ INT_ARGUMENTS = {'dirfd', 'fd', 'flags', 'protection', 'request', 'pid', 'data'}
 
 
 def branch_kind(mnemonic):
-    if mnemonic in INDIRECT and mnemonic.startswith('bl'):
+    if mnemonic == 'bl' or (mnemonic in INDIRECT and mnemonic.startswith('bl')):
         return 'call'
     if mnemonic == 'b' or mnemonic in INDIRECT or mnemonic.startswith('ret'):
         return 'terminal'
@@ -37,17 +37,28 @@ def branch_kind(mnemonic):
     return None
 
 
-def blocks_for(rows, observed=()):
+def blocks_for(rows, observed=(), *, inferred=()):
     """Build decoded basic blocks; unresolved indirect edges remain explicit."""
     if not rows:
         return [], []
     addresses = {r['addr'] for r in rows}
     leaders = {rows[0]['addr']}
+    indirect = {}
+    for src, dst in observed:
+        indirect.setdefault(src, {})[dst] = 'observed single step'
+    for ref in inferred:
+        indirect.setdefault(ref['addr'], {}).setdefault(ref['target'], ref['kind'])
+    previous = None
     for row in rows:
+        if previous is not None and row['addr'] != previous + 4:
+            leaders.add(row['addr'])
+        previous = row['addr']
         if branch_kind(row['mn']):
             target = _branch_target(row['ops'])
             if target in addresses:
                 leaders.add(target)
+            # An observed indirect jump may land in the middle of a block.
+            leaders.update(dst for dst in indirect.get(row['addr'], ()) if dst in addresses)
             if row['addr'] + 4 in addresses:
                 leaders.add(row['addr'] + 4)
     blocks, current = [], None
@@ -60,15 +71,17 @@ def blocks_for(rows, observed=()):
     for block in blocks:
         last = block['instructions'][-1]
         kind, target = branch_kind(last['mn']), _branch_target(last['ops'])
-        if last['mn'] == 'b' or kind == 'conditional':
-            edges.append({'from':block['addr'], 'to':target, 'kind':'taken' if kind == 'conditional' else 'jump', 'source':'decoded'})
+        if last['mn'] in ('b', 'bl') or kind == 'conditional':
+            edge_kind = {'b':'jump', 'bl':'call'}.get(last['mn'], 'taken')
+            edges.append({'from':block['addr'], 'to':target, 'kind':edge_kind,
+                          'source':'decoded' if target is not None else 'unresolved'})
         elif last['mn'] in INDIRECT:
-            targets = [dst for src,dst in observed if src == last['addr']]
-            for dst in targets:
-                edges.append({'from':block['addr'], 'to':dst, 'kind':'indirect', 'source':'observed single step'})
+            targets = indirect.get(last['addr'], {})
+            for dst, source in sorted(targets.items()):
+                edges.append({'from':block['addr'], 'to':dst, 'kind':'indirect', 'source':source})
             if not targets:
                 edges.append({'from':block['addr'], 'to':None, 'kind':'indirect', 'source':'unresolved'})
-        if kind != 'terminal' and last['addr'] + 4 in addresses:
+        if kind != 'terminal' and last['mn'] not in ('b.al', 'b.nv') and last['addr'] + 4 in addresses:
             edges.append({'from':block['addr'], 'to':last['addr']+4, 'kind':'fallthrough', 'source':'decoded'})
     return blocks, edges
 
@@ -79,12 +92,12 @@ class CodeNavigation:
         self.observed = set()
         self.observed_code = {}
         self._step = None
-        self._pid = None
+        self._process_id = None
 
     def sync(self):
-        pid = self.dbg.process.GetProcessID() if self.dbg.process else None
-        if pid != self._pid:
-            self._pid, self._step = pid, None
+        pid = self.dbg.process.GetUniqueID() if self.dbg.process else None
+        if pid != self._process_id:
+            self._process_id, self._step = pid, None
             self.observed.clear()
             self.observed_code.clear()
 
@@ -109,6 +122,14 @@ class CodeNavigation:
         target = _branch_target(row['ops']) if row['mn'] in ('b','bl') or branch_kind(row['mn']) == 'conditional' else None
         if target is not None:
             links.append({'addr':target,'label':self.preview(target) or hex(target)})
+        if row['mn'] in ('adr', 'adrp'):
+            computed = (_adrp_page(address, row['ops']) if row['mn'] == 'adrp'
+                        else _branch_target(row['ops']))
+            if computed is not None:
+                label = 'Page address' if row['mn'] == 'adrp' else 'Address'
+                links.append({'addr':hex(computed), 'label':f'{label} {computed:#x}', 'pane':'memory'})
+                if live:
+                    lines.append(f"{row['ops'].split(',')[0]} ← {computed:#x}")
         if not live:
             return {**row, 'live':False, 'has_context':bool(links), 'lines':['Static selection — register-dependent values are shown only at the current PC.'], 'links':links}
         def reg(name):
@@ -134,12 +155,22 @@ class CodeNavigation:
                     lines.append(f"Memory: {data.hex(' ')} · partial read ({len(data)}/{width} bytes)")
                 else:
                     lines.append('Memory: ' + data.hex(' '))
-                    pair = row['mn'] in ('ldp', 'ldpsw', 'ldnp', 'stp', 'stnp')
+                    pair = row['mn'] in PAIR_OPS
                     size = width // 2 if pair else width
+                    destinations = row['ops'].split(',')
+                    signed = row['mn'].endswith(('sb','sh','sw'))
                     for offset in range(0, width, size):
-                        value = int.from_bytes(data[offset:offset+size], 'little')
+                        word = data[offset:offset+size]
+                        value = int.from_bytes(word, 'little')
                         label = f'Value {offset // size + 1}' if pair else 'Value'
-                        hint = self.preview(value) if size == 8 else ''
+                        dest = destinations[offset // size].strip()
+                        hint = ''
+                        if signed and dest not in ('wzr','xzr'):
+                            bits = 32 if dest.startswith('w') else 64
+                            extended = int.from_bytes(word, 'little', signed=True) & ((1 << bits) - 1)
+                            hint = f'→ {dest} = {extended:#x}'
+                        elif size == 8 and dest.startswith(('x','fp','lr')):
+                            hint = self.preview(value)
                         lines.append(f'{label}: {value:#x} {hint}'.rstrip())
                 links.append({'addr':access['address'],'label':'Effective address','pane':'memory'})
             else:
@@ -202,7 +233,7 @@ class CodeNavigation:
     def observe_stop(self):
         self.sync()
         previous, self._step = self._step, None
-        if not previous: return
+        if not previous or len(previous[3]) != 4: return
         thread = self.dbg.process.GetSelectedThread()
         if (self.dbg.process.GetStopID() == previous[0]+1 and thread.GetThreadID() == previous[1]
                 and thread.GetStopReason() in (lldb.eStopReasonPlanComplete,lldb.eStopReasonTrace)):
@@ -210,20 +241,25 @@ class CodeNavigation:
                 self.observed.add((previous[2],thread.GetFrameAtIndex(0).GetPC()))
                 self.observed_code[(previous[2],thread.GetFrameAtIndex(0).GetPC())] = previous[3]
 
-    def graph(self,address,limit=1024,offset=0):
+    def graph(self,address,limit=1024,offset=0,*,allow_live=True):
         self.sync()
         target = self.dbg.target
+        if not 0 < address < 1 << 64 or address % 4:
+            raise ValueError('Choose a 4-byte aligned ARM64 instruction address.')
         resolved = target.ResolveLoadAddress(address)
         item = resolved.GetFunction()
         if not item.IsValid(): item = resolved.GetSymbol()
         start = item.GetStartAddress().GetLoadAddress(target) if item.IsValid() else address
-        end = item.GetEndAddress().GetLoadAddress(target) if item.IsValid() else start+1024
-        known = start <= address < end and end != lldb.LLDB_INVALID_ADDRESS
-        if not known: start,end = address,address+1024
+        end = item.GetEndAddress().GetLoadAddress(target) if item.IsValid() else 0
+        known = start <= address < end < lldb.LLDB_INVALID_ADDRESS
         limit, offset = int(limit), int(offset)
         if not 16 <= limit <= 16384 or offset < 0 or offset % 4: raise ValueError('Invalid graph range')
-        if not known: end = start + limit*4
-        if start+offset >= end: raise ValueError('Graph offset is outside the function')
+        if not known:
+            start, end = address, min(1 << 64, address + limit*4)
+            section = resolved.GetSection()
+            if section.IsValid():
+                end = min(end, section.GetLoadAddress(target) + section.GetByteSize())
+        if start+offset+4 > end: raise ValueError('Graph offset is outside the function')
         count = min((end-start-offset)//4,limit)
         rows = self.instructions(start+offset,count)
         recorder = getattr(self.dbg, 'instruction_trace', None)
@@ -232,35 +268,43 @@ class CodeNavigation:
         row_addresses = {r['addr'] for r in rows}
         if recorder and not recorder.readonly and recorder._identity() == getattr(recorder, 'identity', None):
             trace_edges = {edge for edge in getattr(recorder, 'edges', set())
-                           if edge[0] in row_addresses and self.dbg.read_memory(edge[0], 4).hex() == recorder.edge_code.get(edge)}
+                           if edge[0] in row_addresses and len(recorder.edge_code.get(edge, '')) == 8
+                           and self.dbg.read_memory(edge[0], 4).hex() == recorder.edge_code[edge]}
             visited = getattr(recorder, 'visited', {})
         observed = {edge for edge in self.observed if edge[0] in row_addresses and self.dbg.read_memory(edge[0],4) == self.observed_code.get(edge)}
-        blocks,edges = blocks_for(rows,observed | trace_edges)
-        inferred = {r['addr']: r for r in reference_candidates(rows, self.dbg.read_memory) if r['kind'].startswith('inferred indirect')}
+        inferred = [r for r in reference_candidates(rows, self.dbg.read_memory)
+                    if r['kind'].startswith('inferred indirect')]
+        blocks,edges = blocks_for(rows, observed | trace_edges, inferred=inferred)
+        pc = self.dbg.pc()
+        frame = self.dbg.frame() if allow_live and pc in row_addresses else None
         for block in blocks:
-            last = block['instructions'][-1]
             block['visits'] = sum(visited.get(i['addr'], 0) for i in block['instructions'])
-            if last['addr'] in inferred:
-                ref = inferred[last['addr']]
-                if not any(e['from'] == block['addr'] and e['to'] == ref['target'] for e in edges):
-                    edges.append({'from': block['addr'], 'to': ref['target'], 'kind': 'indirect', 'source': ref['kind']})
-        for block in blocks:
             last = block['instructions'][-1]
-            if last['addr'] == self.dbg.pc() and branch_kind(last['mn']) == 'conditional':
-                taken = _evaluate_condition(DisasmRow(last['addr'],b'',last['mn'],last['ops'],'',True),self.dbg.frame())
+            if (last['addr'] == pc and branch_kind(last['mn']) == 'conditional'
+                    and frame and frame.GetFrameID() == 0 and frame.GetPC() == pc):
+                taken = _evaluate_condition(DisasmRow(last['addr'],b'',last['mn'],last['ops'],'',True),frame)
                 for edge in edges:
                     if edge['from']==block['addr'] and taken is not None:
                         edge['active'] = (edge['kind']=='taken') == taken
         return {'name':item.GetName() if item.IsValid() else 'Unknown function', 'start':start,
-                'blocks':blocks,'edges':edges,'pc':self.dbg.pc(), 'truncated':start+offset+len(rows)*4<end or not known,
-                'next':offset+len(rows)*4 if len(rows)==count and start+offset+len(rows)*4<end else None,
+                'blocks':blocks,'edges':edges,'pc':pc, 'truncated':start+offset+len(rows)*4<end or not known,
+                'next':offset+len(rows)*4 if len(rows)==count and start+offset+len(rows)*4+4<=end else None,
                 'coverage':'{} decoded instructions. Direct, inferred and observed edges are distinguished; unresolved edges remain explicit. {}'.format(len(rows), 'Unknown function boundary; selected window only.' if not known else '')}
 
     def module(self,name=None):
         if not self.dbg.target: raise ValueError('Open a target first')
-        name = name or self.dbg.target.GetExecutable().GetFilename()
-        for module in self.dbg.target.module_iter():
-            if module.GetFileSpec().GetFilename() == name: return module
+        target = self.dbg.target
+        if not name:
+            module = target.FindModule(target.GetExecutable())
+            if module.IsValid():
+                return module
+            raise ValueError('The executable module is unavailable')
+        matches = [module for module in target.module_iter()
+                   if name in (str(module.GetFileSpec()), module.GetFileSpec().GetFilename())]
+        if len(matches) == 1:
+            return matches[0]
+        if matches:
+            raise ValueError('Ambiguous module name. Select the full module path.')
         raise ValueError('Module is not loaded')
 
     def symbols(self,query='',module=None,offset=0):
@@ -285,14 +329,16 @@ class CodeNavigation:
         section = mod.FindSection('__TEXT').FindSubSection('__text')
         if not section.IsValid(): raise ValueError('Module has no __TEXT,__text section')
         base,size = section.GetLoadAddress(self.dbg.target),section.GetByteSize()
+        if base == lldb.LLDB_INVALID_ADDRESS:
+            raise ValueError('The selected code section is not loaded')
         if offset < 0 or offset % 4 or offset > size: raise ValueError('Invalid scan offset')
         scan_start = max(0,offset-1024)
         requested = min((size-scan_start)//4,16384)
-        rows = self.instructions(base+scan_start,requested)
+        rows = self.instructions(base+scan_start,requested) if requested else []
         refs = [r for r in reference_candidates(rows, self.dbg.read_memory)
                 if r['target'] == address and r['addr'] >= base+offset]
         next_offset = scan_start+len(rows)*4
-        short = len(rows) < requested
+        short = len(rows) < requested or 0 < size - next_offset < 4
         return {'rows':refs,'next':next_offset,'complete':next_offset>=size or short,
                 'coverage_complete':next_offset>=size,
                 'coverage':'Selected module: direct branches and conservative basic-block address propagation, including current pointer contents. Inferences are labeled; constants are discarded at control boundaries. Pages overlap by 256 instructions.' +
