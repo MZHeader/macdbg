@@ -110,7 +110,11 @@ class WorkspaceUnitTests(unittest.TestCase):
         nav.instructions = mock.Mock(return_value=[
             dict(addr=0x1000, mn='blr', ops='x16', comment='')])
         nav.preview = mock.Mock(side_effect={0x14000:'read', 0x20000:'buffer'}.__getitem__)
-        lines = nav.info(0x1000)['lines']
+        info = nav.info(0x1000)
+        lines = info['lines']
+        self.assertEqual(info['arguments'][0], {'name': 'fd', 'register': 'w0',
+                                               'value': '0xffffffff', 'preview': '(-1)'})
+        self.assertEqual(info['arguments'][2]['preview'], '')
         self.assertIn('fd (w0) = 0xffffffff (-1)', lines)
         self.assertIn('buffer (x1) = 0x20000 buffer', lines)
         self.assertIn('length (x2) = 0x30000', lines)
@@ -132,6 +136,8 @@ class WorkspaceUnitTests(unittest.TestCase):
         nav.instructions = mock.Mock(return_value=[row])
         info = nav.info(0x1000)
         self.assertIn(hex(raw), info['lines'][0])
+        self.assertEqual(info['target_value'], hex(raw))
+        self.assertEqual(info['target'], '0x100000100')
         self.assertEqual(info['links'][0]['addr'], '0x100000100')
         self.assertEqual(info['target_register'], 'x8')
         self.assertFalse(nav.observed)
@@ -155,7 +161,11 @@ class WorkspaceUnitTests(unittest.TestCase):
             dict(addr=0x1000, mn='ldr', ops='x0, [x1]', comment='')])
         for data, message in ((b'', 'unreadable'), (b'\x01\x02', 'partial read (2/8 bytes)')):
             debugger.read_memory.return_value = data
-            lines = nav.info(0x1000)['lines']
+            info = nav.info(0x1000)
+            lines = info['lines']
+            self.assertFalse(info['memory']['complete'])
+            self.assertEqual(info['memory']['bytes_read'], len(data))
+            self.assertEqual(info['memory']['hex'], data.hex())
             self.assertIn(message, lines[-1])
             self.assertFalse(any(s.startswith('Value:') for s in lines))
 

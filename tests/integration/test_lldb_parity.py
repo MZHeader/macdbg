@@ -263,6 +263,18 @@ class LLDBParityTests(unittest.TestCase):
                 self.assertEqual(result['pc'], stop['pc'])
         self.assertTrue(any(row['addr'] == caller and not row['is_pc']
                             for row in result['instructions']))
+        for command in ('instruction', 'graph', 'references'):
+            result = s.dispatch(command, {})
+            self.assertTrue(result['ok'], result)
+            self.assertEqual((result['pc'], result['frame_pc'], result['frame_index']),
+                             (stop['pc'], caller, 1))
+            address = result['addr'] if command == 'instruction' else result['address']
+            self.assertEqual(int(str(address), 0), caller)
+            if command == 'instruction':
+                self.assertFalse(result['live'])
+            if command == 'graph':
+                self.assertFalse(any('active' in e for e in result['edges']))
+        self.assertFalse(s.dispatch('instruction', {'addr': stop['pc']})['live'])
 
     def test_console_caller_follow_and_live_pc_are_separate(self):
         e = Engine(str(FIXTURE_DIR / 'investigation_fixture'), [])

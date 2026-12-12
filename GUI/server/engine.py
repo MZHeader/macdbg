@@ -21,6 +21,7 @@ from macdbg.core.debugger import Debugger
 from macdbg.core.disasm import disasm_around, extract_addr
 from macdbg.core.events import EventPump, OutputEvent, StopEvent
 from macdbg.core.registers import collect as collect_regs, flag_layout_for, read_unsigned, snapshot as reg_snapshot
+from macdbg.core.scanning import image_string_page
 from macdbg.core.state import Watch
 from macdbg.core.tracer import Tracer
 from macdbg.core.trace_log import TraceLog
@@ -268,19 +269,12 @@ class Engine:
     def _extract_bin_strings(self, run_id, offset=0, query='') -> None:
         if not self.dbg.run or self.dbg.run.id != run_id:
             return
-        size = 4000
         try:
-            if offset < 0 or not isinstance(query, str) or len(query) > 1024:
-                raise ValueError('Invalid image string query')
-            rows = self.dbg.extract_strings(min_len=5, limit=size + 1, with_encoding=True,
-                                            offset=offset, query=query)
+            self._strings_bin, self._image_page = image_string_page(
+                self.dbg, query=query, offset=offset, limit=4000)
         except Exception as error:
             self._console("[strings] " + str(error), error=True)
             return
-        self._strings_bin = rows[:size]
-        self._image_page = {'offset': offset, 'query': query, 'count': len(self._strings_bin),
-                            'previous': max(0, offset - size) if offset else None,
-                            'next': offset + size if len(rows) > size else None}
         self._emit(self._strings_snapshot())
 
     def _c_image_strings(self, args):

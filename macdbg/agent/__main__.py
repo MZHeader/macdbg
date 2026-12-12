@@ -2,13 +2,13 @@ from __future__ import annotations
 
 """CLI front-end for the headless macdbg agent.
 
-Run via ./agent.sh (sets PYTHONPATH the same way macdbg.sh does), e.g.:
+Run from the checkout with ./agent.sh.
 
-    ./agent.sh start ./test/denyatt
-    ./agent.sh cmd s1234 breakpoint_toggle --json '{"addr": 4295000000}'
-    ./agent.sh cmd s1234 continue
-    ./agent.sh status s1234
-    ./agent.sh stop s1234
+    ./agent.sh start --session inspect /path/to/program
+    ./agent.sh status inspect
+    ./agent.sh cmd inspect instruction
+    ./agent.sh cmd inspect symbols --json '{"query":"main"}'
+    ./agent.sh stop inspect
 """
 
 import argparse
@@ -383,7 +383,11 @@ def main() -> int:
                     help="loader stops before initializers; entry advances to main")
     sp.set_defaults(func=cmd_start)
 
-    sp = sub.add_parser("cmd", help="send one command to a running session")
+    sp = sub.add_parser(
+        "cmd", help="send one command to a running session",
+        epilog="Inspect a stop with instruction, disasm, registers, graph, references or symbols. "
+               "Use extract_strings with query, offset and limit to page image strings. "
+               "See .skills/macdbg-agent/references/commands.md for examples and instruction history.")
     sp.add_argument("session")
     sp.add_argument("command")
     sp.add_argument("--json", default=None, help="JSON object of command arguments")

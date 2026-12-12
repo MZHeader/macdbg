@@ -285,6 +285,7 @@ class AgentStopDeliveryTests(unittest.TestCase):
         debugger.in_user_step.return_value = False
         session = AgentSession.__new__(AgentSession)
         session.dbg = debugger
+        session.code = mock.Mock()
         session.tracer = types.SimpleNamespace(hardware_bp_ids=set(), flush_network=lambda _process: [])
         session._drain_lldb_pipe = mock.Mock()
         session._drain_console = lambda: ''
@@ -302,6 +303,7 @@ class AgentStopDeliveryTests(unittest.TestCase):
         with mock.patch.dict(AgentSession._pump.__globals__, {'lldb': fake}):
             result = session._pump()
         self.assertEqual(result['event'], 'exited')
+        self.assertEqual(session.code.observe_stop.call_count, 2)
         self.assertEqual(debugger.cont.call_count, 2)
         self.assertEqual(debugger.auto_clock.apply_stop.call_count, 2)
 

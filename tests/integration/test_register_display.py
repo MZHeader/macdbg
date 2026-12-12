@@ -31,7 +31,11 @@ class RegisterDisplayTests(unittest.TestCase):
             result = self.session.dispatch('continue', {'timeout': 10})
             self.assertEqual(result['event'], 'stop', result)
         self.assertEqual(self.dbg.pc(), self.ws.address(symbol))
-        return self.ws.command('instruction', {'address': symbol})
+        gui = self.ws.command('instruction', {'address': symbol})
+        agent = self.session.dispatch('instruction', {})
+        self.assertTrue(agent['ok'], agent)
+        self.assertEqual({k: agent[k] for k in gui}, gui)
+        return gui
 
     def test_program_entry_argument_vector(self):
         regs = {r['name']: r for r in self.session.cmd_registers()['registers']}
@@ -67,7 +71,11 @@ class RegisterDisplayTests(unittest.TestCase):
         self.assertEqual(gui['w10']['value'], '0xffffffff')
         self.assertEqual(self.ws.register_bytes('v2'), b'\xa5' * 16)
         self.assertEqual(len(info['call_registers']), 8)
-        self.assertEqual(info['call_registers'][4], {'text': 'x4 = 0x0', 'zero': True})
+        self.assertNotIn('arguments', info)
+        self.assertEqual(info['call_registers'][5]['value'], '0x1122334455667788')
+        self.assertEqual(info['call_registers'][6]['value'], '0xffffffffffffffff')
+        self.assertEqual(info['call_registers'][4], {'register': 'x4', 'value': '0x0', 'preview': '',
+                                                     'text': 'x4 = 0x0', 'zero': True})
         for i in range(3):
             row = gui[f'x{i}']
             self.assertEqual(row['string'], 'Register "demo" text')
@@ -93,13 +101,23 @@ class RegisterDisplayTests(unittest.TestCase):
             address = self.ws.address('$x7') + delta
             self.assertEqual(info['links'][0]['addr'], hex(address))
             self.assertEqual(info['lines'][1], 'Memory: ' + self.dbg.read_memory(address, width).hex(' '))
+            self.assertEqual(info['memory']['size'], width)
+            self.assertTrue(info['memory']['complete'])
+            self.assertEqual(info['memory']['hex'], self.dbg.read_memory(address, width).hex())
             self.assertEqual(self.session.dispatch('step_in', {'timeout': 10})['event'], 'stop')
             for reg, value in expected.items():
                 self.assertEqual(int.from_bytes(self.ws.register_bytes(reg), 'little'), value, symbol)
 
     def test_known_call_labels_and_static_selection(self):
         self.assertFalse(self.ws.command('instruction', {'address': 'reg_named'})['live'])
-        lines = self.stop_at('reg_named')['lines']
+        info = self.stop_at('reg_named')
+        self.assertNotIn('call_registers', info)
+        self.assertEqual([(a['name'], a['register']) for a in info['arguments']],
+                         [('left', 'x0'), ('right', 'x1')])
+        for arg in info['arguments']:
+            self.assertEqual(int(arg['value'], 16), self.ws.address('$' + arg['register']))
+        self.assertIn('Café Héllo', info['arguments'][1]['preview'])
+        lines = info['lines']
         self.assertIn('strcmp', lines[0])
         self.assertIn('left (x0)', lines[1])
         self.assertIn('text_reg', lines[1])

@@ -2,6 +2,7 @@
 import ctypes
 import re
 import struct
+import sys
 from collections import deque
 from functools import lru_cache
 from heapq import merge
@@ -189,6 +190,25 @@ def search(dbg, needle, max_hits, budget, scope, cancelled, address, size):
 _TEXT = re.compile(r'[^\x00-\x1f\x7f-\x9f\ud800-\udfff]+')
 _LATIN_RUN = re.compile(r'[\x20-\x7e]{4}')
 _NONZERO = re.compile(rb'[^\0]')
+
+
+def image_string_page(debugger, *, min_len=5, query='', offset=0, limit=None):
+    """Page after filtering, reading one extra match to detect a full last page."""
+    if not isinstance(query, str) or len(query) > 1024:
+        raise ValueError('Use up to 1024 characters for the image string search.')
+    if limit is not None and not 1 <= limit <= 4000:
+        raise ValueError('Choose 1 to 4000 strings per page.')
+    size = limit + 1 if limit is not None else None
+    if not 0 <= offset <= sys.maxsize - (size or 0):
+        raise ValueError('Invalid image string offset.')
+    rows = debugger.extract_strings(min_len=min_len, limit=size, with_encoding=True,
+                                    offset=offset, query=query)
+    more = limit is not None and len(rows) > limit
+    if more:
+        rows = rows[:limit]
+    return rows, {'offset': offset, 'query': query, 'count': len(rows), 'complete': not more,
+                  'previous': max(0, offset - limit) if offset and limit else None,
+                  'next': offset + limit if more else None}
 
 
 def image_strings(data, base, minimum, *, wide=False):

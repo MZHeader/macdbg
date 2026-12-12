@@ -222,11 +222,43 @@ class WorkspaceIntegrationTests(unittest.TestCase):
         before = self.ws.code.graph(source)
         self.assertTrue(any(edge['source']=='unresolved' for edge in before['edges']))
         destination = self.session.dbg.frame().FindRegister('x0').GetValueAsUnsigned()
+        info = self.session.dispatch('instruction', {})
+        self.assertEqual(info['target'], hex(destination))
+        self.assertEqual(info['target_value'], hex(destination))
+        self.assertEqual(self.session.dispatch('graph', {})['edges'], before['edges'])
         self.ws.code.arm_observation()
         self.assertEqual(self.session.dispatch('step_in',{'timeout':10})['event'],'stop')
         self.ws.code.observe_stop()
         graph = self.ws.code.graph(source)
         self.assertTrue(any(e['to']==destination and e['source']=='observed single step' for e in graph['edges']),graph)
+        after = self.session.dispatch('graph', {'addr': source})
+        self.assertEqual(after['edges'], graph['edges'])
+        self.assertTrue(self.session.dispatch('restart', {})['ok'])
+        fresh = self.session.dispatch('graph', {'addr': 'ui_indirect'})
+        self.assertNotEqual(fresh['run_id'], after['run_id'])
+        self.assertEqual(fresh['edges'], before['edges'])
+
+    def test_headless_navigation_rejects_invalid_arguments_without_moving_pc(self):
+        d = self.session.dbg
+        stop = d.process.GetStopID(), d.pc()
+        for cmd, args in (
+                ('instruction', {'address': '$pc+1'}), ('instruction', {'addr': True}),
+                ('instruction', {'addr': '0x4'}), ('graph', {'addr': '0x4'}),
+                ('instruction', {'addr': 'main', 'address': 'ui_load'}),
+                ('instruction', {'addr': 'unresolved_name'}), ('instruction', {'addr': 1 << 64}),
+                ('instruction', {'addr': 'some_function()'}), ('graph', {'offset': -1}),
+                ('graph', {'limit': 16385}), ('graph', {'limit': True}),
+                ('symbols', {'module': 'no-such-image'}), ('symbols', {'query': 23}),
+                ('symbols', {'limit': 0}), ('symbols', {'offset': -1}),
+                ('references', {'offset': 1}), ('references', {'expected_address': d.pc()+4}),
+                ('extract_strings', {'limit': 0}), ('extract_strings', {'limit': 4001}),
+                ('extract_strings', {'query': 2}), ('extract_strings', {'offset': -1}),
+                ('extract_strings', {'offset': 1 << 64}), ('extract_strings', {'limt': 1})):
+            with self.subTest(cmd=cmd, args=args):
+                result = self.session.dispatch(cmd, args)
+                self.assertFalse(result['ok'])
+                self.assertNotIn('internal error', result['error'])
+                self.assertEqual((d.process.GetStopID(), d.pc()), stop)
 
     def test_watchpoint_editor_can_change_range_and_access(self):
         watch = self.ws.command('watchpoint_save',{'address':'ui_buffer','size':1,'access':'write'})['watchpoints'][0]

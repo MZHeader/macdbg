@@ -217,6 +217,8 @@ class WorkflowTests(unittest.TestCase):
             self.assertTrue(status["awaiting_event"])
             self.assertIsNone(status["pc"])
             for command, args in [('registers', {}), ('write_register', {'name': 'x0', 'value': 3}),
+                                  ('instruction', {}), ('graph', {}), ('references', {}),
+                                  ('symbols', {}), ('extract_strings', {}),
                                   ('backtrace', {}), ('disasm', {}), ('set_pc', {'addr': 0})]:
                 self.assertIn('wait', agent.cmd(command, args)['error'])
             self.assertIn("wait", agent.cmd("step_in")["error"])
@@ -226,6 +228,43 @@ class WorkflowTests(unittest.TestCase):
             status = agent.cmd("status")
             self.assertFalse(status["awaiting_event"])
             self.assertEqual(status["pc"], stopped["stop"]["pc"])
+
+    def test_cli_navigation_and_image_pages_preserve_the_stop(self):
+        with AgentProcess(FIXTURE, 'io', env=self.env) as agent:
+            before = agent.cmd('status')
+            info = agent.cmd('instruction')
+            self.assertTrue(info['live'])
+            self.assertEqual(info['addr'], before['pc'])
+            self.assertEqual(info['location']['kind'], 'target')
+            page = agent.cmd('symbols', {'query': 'WORKFLOW_MARKER', 'limit': 1})
+            symbol, = page['rows']
+            self.assertEqual(symbol['name'], 'workflow_marker')
+            static = agent.cmd('instruction', {'addr': 'workflow_fixture!workflow_marker'})
+            self.assertFalse(static['live'])
+            self.assertEqual(static['addr'], symbol['addr'])
+            refs = agent.cmd('references', {'address': 'workflow_marker', 'expected_address': symbol['addr']})
+            self.assertTrue(refs['coverage_complete'], refs)
+            self.assertTrue(any(r['target'] == symbol['addr'] and r['mn'] == 'bl' for r in refs['rows']))
+            graph = agent.cmd('graph', {'addr': '$pc', 'limit': '0x10'})
+            self.assertEqual(graph['next'], 64)
+            following = agent.cmd('graph', {'address': 'main', 'limit': 16, 'offset': graph['next']})
+            self.assertEqual(following['previous'], graph['offset'])
+            self.assertEqual(following['blocks'][0]['addr'], graph['start'] + 64)
+            strings = agent.cmd('extract_strings')['strings']
+            self.assertGreater(len(strings), 2)
+            first = agent.cmd('extract_strings', {'limit': 2})
+            self.assertFalse(first['complete'])
+            last = agent.cmd('extract_strings', {'offset': first['next'], 'limit': len(strings)-2})
+            self.assertEqual(first['strings'] + last['strings'], strings)
+            self.assertTrue(last['complete'])
+            self.assertIsNone(last['next'])
+            search = agent.cmd('extract_strings', {'query': 'workflow_complete', 'limit': 1})
+            self.assertEqual([s['text'] for s in search['strings']], ['WORKFLOW_COMPLETE'])
+            self.assertEqual(agent.cmd('instruction')['stop_id'], info['stop_id'])
+            self.assertEqual(agent.cmd('status')['pc'], before['pc'])
+            self.assertEqual(agent.continue_to_exit()['exit']['code'], 0)
+            for name in ('instruction', 'symbols', 'references', 'graph'):
+                self.assertFalse(agent.cmd(name)['ok'], name)
 
     def test_navigation_resolves_symbols_and_register_offsets_without_executing(self):
         with self.gui() as (engine, events):

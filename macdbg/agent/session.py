@@ -22,6 +22,8 @@ except ImportError as e:
     ) from e
 
 from ..core import investigation
+from ..core.code_navigation import NAVIGATION_COMMANDS, CodeNavigation
+from ..core.scanning import image_string_page
 from ..core.session_controller import breakpoint_ids
 from ..core.debugger import Debugger, StepError
 from ..core.disasm import disasm_around
@@ -90,6 +92,7 @@ class AgentSession:
         self.attach_pid = attach_pid
         self.pause_on_exit = False
         self.dbg = Debugger()
+        self.code = CodeNavigation(self.dbg)
         self.dbg.launch_stop = stop_at
         self.tracer = Tracer()
         self.tracer.debugger = self.dbg
@@ -178,10 +181,10 @@ class AgentSession:
         try:
             if getattr(self, '_awaiting_event', False) and cmd in _RESUME_COMMANDS and cmd != 'wait':
                 return {"ok": False, "error": "A resume is outstanding. Use wait or interrupt, then wait."}
-            if getattr(self, '_awaiting_event', False) and cmd in (
+            if getattr(self, '_awaiting_event', False) and (cmd in NAVIGATION_COMMANDS or cmd in (
                     'registers', 'backtrace', 'select_thread', 'threads', 'disasm',
                     'read_memory', 'write_memory', 'write_register', 'set_pc',
-                    'memory_search', 'scan_live_strings'):
+                    'memory_search', 'extract_strings', 'scan_live_strings')):
                 return {"ok": False, "error": "Use wait to receive the next stop before inspecting or editing live state."}
             if cmd == 'instruction_trace_run':
                 self.dbg.require_decision_resolved()
@@ -245,7 +248,10 @@ class AgentSession:
         if cmd == "continue":
             return self._pump(resume=self.dbg.cont, max_wait=timeout, poll_cb=poll_cb)
         if cmd == "step_in":
-            return self._pump(resume=self.dbg.step_in, max_wait=timeout, poll_cb=poll_cb)
+            def step():
+                self.code.arm_observation()
+                self.dbg.step_in()
+            return self._pump(resume=step, max_wait=timeout, poll_cb=poll_cb)
         if cmd == "step_over":
             return self._pump(resume=self.dbg.step_over, max_wait=timeout, poll_cb=poll_cb)
         if cmd == "step_out":
@@ -262,6 +268,8 @@ class AgentSession:
 
     def _dispatch_plain(self, cmd: str, args: dict) -> dict:
         from ..core.session_controller import ANALYSIS_COMMANDS, analysis_command
+        if cmd in NAVIGATION_COMMANDS:
+            return self.cmd_navigation(cmd, args)
         if cmd in ANALYSIS_COMMANDS:
             return {'ok':True, **analysis_command(self.dbg,self.tracer,cmd,args)}
         if cmd == "clock_status":
@@ -410,8 +418,15 @@ class AgentSession:
         if cmd == "memory_search":
             return self.cmd_memory_search(args)
         if cmd == "extract_strings":
-            hits = self.dbg.extract_strings(min_len=_int_arg(args.get("min_len", 5)), with_encoding=True)
-            return {"ok": True, "strings": [{"addr": a, "text": s, "encoding": enc} for a, s, enc in hits]}
+            extra = args.keys() - {'min_len', 'offset', 'limit', 'query', 'timeout'}
+            if extra:
+                raise SessionError(f"Unknown extract_strings argument: {', '.join(sorted(extra))}")
+            hits, page = image_string_page(
+                self.dbg, min_len=_int_arg(args.get('min_len', 5)), query=args.get('query', ''),
+                offset=_int_arg(args.get('offset', 0)),
+                limit=_int_arg(args['limit']) if 'limit' in args else None)
+            return {"ok": True, **page, "strings": [
+                {"addr": a, "text": s, "encoding": enc} for a, s, enc in hits]}
         if cmd == "scan_live_strings":
             hits = self.dbg.scan_live_strings(
                 min_len=_int_arg(args.get("min_len", 8)),
@@ -655,6 +670,37 @@ class AgentSession:
             {"name": r.name, "value": r.value, "annotation": r.annotation} for r in rows
         ]}
 
+    def cmd_navigation(self, command, args):
+        if not self._process_stopped() or self.dbg.in_user_step() or self.dbg.instruction_trace.run:
+            raise SessionError('Pause the target and wait for a stop before inspecting code.')
+        options = {k: v for k, v in args.items() if k != 'timeout'}
+        if 'addr' in options:
+            if 'address' in options:
+                raise ValueError('Specify only one of addr and address.')
+            options['address'] = options.pop('addr')
+        extra = options.keys() - NAVIGATION_COMMANDS[command]
+        if extra:
+            raise SessionError(f"Unknown {command} argument: {', '.join(sorted(extra))}")
+        for key in ('offset', 'limit', 'expected_address'):
+            if key in options:
+                options[key] = _int_arg(options[key])
+        frame = self.dbg.frame()
+        if command != 'symbols' and 'address' not in options:
+            if not frame:
+                raise SessionError('No selected frame. Supply an address or select a thread.')
+            options['address'] = frame.GetPC()
+        caller = frame if frame and frame.GetFrameID() != 0 else None
+        result = self.code.query(command, options, frame=caller)
+        thread = self.dbg.process.GetSelectedThread()
+        live = thread.GetFrameAtIndex(0)
+        # The graph may be centered in a caller. Keep the live PC separate.
+        return {'ok': True, **result, 'run_id': self.dbg.run.id if self.dbg.run else None,
+                'stop_id': self.dbg.process.GetStopID(),
+                'thread_id': thread.GetThreadID() if thread.IsValid() else None,
+                'pc': live.GetPC() if live.IsValid() else None,
+                'frame_index': frame.GetFrameID() if frame else None,
+                'frame_pc': frame.GetPC() if frame else None}
+
     def cmd_disasm(self, addr: Optional[int], count: int) -> dict:
         if not self.dbg.target:
             return {"ok": False, "error": "no target"}
@@ -881,6 +927,7 @@ class AgentSession:
                 self._last_handled_stop = stop_key
                 self._awaiting_event = False
                 self.dbg.select_stopped_thread()
+                self.code.observe_stop()
                 from macdbg.core.session_controller import prepare_stop
                 preparation = prepare_stop(self.dbg, observed_ns, self._log)
                 if preparation == 'resumed':

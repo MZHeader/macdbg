@@ -4,11 +4,19 @@ import os
 
 import lldb
 
+from .address import code_location, resolve_one
 from .disasm import DisasmRow, _adrp_page, _branch_target, _evaluate_condition
 from .code_flow import reference_candidates
 from .arm64_operands import INDIRECT, PAIR_OPS, RETURNS, STRUCTURE_OPS, branch_kind, memory_access
 from .pointer_preview import preview_address
 from .registers import read_unsigned
+
+NAVIGATION_COMMANDS = {
+    'instruction': {'address'},
+    'graph': {'address', 'limit', 'offset'},
+    'references': {'address', 'module', 'offset', 'expected_address'},
+    'symbols': {'module', 'query', 'offset', 'limit'},
+}
 
 # Fixed arguments only. In particular, optional arguments need a concrete ABI
 # and signature, and an integer such as a length must not be dereferenced.
@@ -88,6 +96,33 @@ class CodeNavigation:
             self.observed.clear()
             self.observed_code.clear()
 
+    def query(self, action, args, *, frame=None):
+        """Shared read-only queries. A caller frame supplies static context only."""
+        offset = int(args.get('offset', 0))
+        module = args.get('module')
+        if module is not None and not isinstance(module, str):
+            raise ValueError('Module must be a filename or full path.')
+        if action == 'symbols':
+            return self.symbols(args.get('query', ''), module, offset, limit=int(args.get('limit', 500)))
+        address = resolve_one(self.dbg, args['address'], frame=frame)
+        if action == 'references':
+            if 'expected_address' in args and int(str(args['expected_address']), 0) != address:
+                raise ValueError('The reference address changed. Start a new search.')
+            return {**self.references(address, module, offset),
+                    'address': hex(address)}
+        if not address or address % 4:
+            raise ValueError('Choose a 4-byte aligned ARM64 instruction address.')
+        if action == 'graph':
+            graph = self.graph(address, args.get('limit', 1024), offset if 'offset' in args else None,
+                               allow_live=frame is None)
+            if not graph['blocks']:
+                raise ValueError(f"No instructions at {graph['start'] + graph['offset']:#x}.")
+            return graph
+        info = self.info(address, allow_live=frame is None)
+        if not info.get('mn'):
+            raise ValueError(f'No instruction at {address:#x}.')
+        return {**info, 'location': code_location(self.dbg, address)}
+
     def instructions(self, address, count, *, for_references=False):
         target = self.dbg.target
         instructions = target.ReadInstructions(lldb.SBAddress(address,target), min(count,16384))
@@ -132,13 +167,14 @@ class CodeNavigation:
         rows = self.instructions(address,1)
         if not rows:
             return {'addr':address, 'lines':['Instruction unavailable'], 'links':[]}
-        row, d = rows[0], self.dbg
+        row, d = dict(rows[0]), self.dbg
         frame = d.frame()
         live = bool(allow_live and frame and frame.IsValid() and frame.GetFrameID() == 0
                     and address == frame.GetPC() and d.process.GetState() == lldb.eStateStopped)
         lines, links = [], []
         target = _branch_target(row['ops']) if row['mn'] in ('b','bl') or branch_kind(row['mn']) == 'conditional' else None
         if target is not None:
+            row['target'] = hex(target)
             links.append({'addr':target,'label':self.preview(target) or hex(target)})
         if row['mn'] in ('adr', 'adrp'):
             computed = (_adrp_page(address, row['ops']) if row['mn'] == 'adrp'
@@ -154,6 +190,7 @@ class CodeNavigation:
             return read_unsigned(frame, name)
         if branch_kind(row['mn']) == 'conditional':
             taken = _evaluate_condition(DisasmRow(address,b'',row['mn'],row['ops'],'',True),frame)
+            row['taken'] = taken
             lines.append('Branch: ' + ('taken' if taken else 'not taken') if taken is not None else 'Branch outcome unavailable')
             names = re.findall(r'\b(?:[wx](?:\d+|zr)|fp|lr)\b',row['ops']) or ['cpsr']
             for name in names:
@@ -165,6 +202,8 @@ class CodeNavigation:
                 effective = int(access['address'], 16)
                 width = access['size']
                 data = d.read_memory(effective, width)
+                row['memory'] = {**access, 'hex': data.hex(), 'bytes_read': len(data),
+                                 'complete': len(data) == width}
                 phase = ' · before store' if access['access'] == 'write' else ''
                 lines.append(f'Effective address: {effective:#x} · {width} byte{"s" if width != 1 else ""}{phase}')
                 if not data:
@@ -198,8 +237,9 @@ class CodeNavigation:
                 lines.append('Memory access unavailable for these operands.')
         if row['mn'] in INDIRECT or row['mn'] in RETURNS:
             operand = row['ops'].partition(',')[0].strip() or 'lr'
-            row = dict(row, target_register=operand)
+            row['target_register'] = operand
             value = reg(operand)
+            row['target_value'] = hex(value) if value is not None else None
             if value is None:
                 lines.append(f'Live {operand} unavailable')
             else:
@@ -208,12 +248,14 @@ class CodeNavigation:
                 if target is None:
                     lines.append('LLDB code address unavailable')
                 else:
+                    row['target'] = hex(target)
                     label = 'Return address' if row['mn'] in RETURNS else 'Indirect target'
                     if row['mn'] not in ('br', 'blr', 'ret'):
                         label = 'LLDB code address'
                     links.append({'addr':hex(target), 'label':f'{label} {target:#x}', 'pane':'disasm'})
         if branch_kind(row['mn']) == 'call':
             name = row['comment'] or (self.preview(target) if target else '')
+            row['callee'] = name or None
             lines.append('Call: '+(name or 'indirect / unknown signature'))
             # An exact import or symbol, never a substring like Reader::read().
             signature = name.removeprefix('symbol stub for: ').rsplit('`', 1)[-1].removeprefix('_')
@@ -225,16 +267,21 @@ class CodeNavigation:
                 for index in range(8):
                     key = 'x' + str(index)
                     value = reg(key)
+                    preview = self.preview(value) if value else ''
                     text = f'{key} = unavailable'
                     if value is not None:
-                        preview = self.preview(value) if value else ''
                         text = '{} = {:#x} {}'.format(key, value, preview).rstrip()
-                    registers.append({'text': text, 'zero': value == 0})
-                return {**row, 'live': True, 'lines': lines, 'links': links,
+                    registers.append({'register': key, 'value': hex(value) if value is not None else None,
+                                      'preview': preview, 'text': text, 'zero': value == 0})
+                return {**row, 'live': True, 'has_context': True, 'lines': lines, 'links': links,
                         'call_registers': registers}
+            row['arguments'] = []
             for index, label in enumerate(labels):
                 key = ('w' if label in INT_ARGUMENTS else 'x') + str(index)
                 value = reg(key)
+                argument = {'name': label, 'register': key,
+                            'value': hex(value) if value is not None else None, 'preview': ''}
+                row['arguments'].append(argument)
                 if value is None:
                     lines.append(f'{label} ({key}) = unavailable')
                     continue
@@ -244,6 +291,7 @@ class CodeNavigation:
                         hint = f'({value - (1 << 32)})'
                 elif value and label != 'length':
                     hint = self.preview(value)
+                argument['preview'] = hint
                 lines.append(f'{label} ({key}) = {value:#x} {hint}'.rstrip())
                 if label == 'flags':
                     access = {os.O_RDONLY:'O_RDONLY',os.O_WRONLY:'O_WRONLY',os.O_RDWR:'O_RDWR'}.get(value & os.O_ACCMODE,'unknown access')
@@ -254,7 +302,7 @@ class CodeNavigation:
     def arm_observation(self):
         self.sync()
         frame = self.dbg.frame()
-        rows = self.instructions(frame.GetPC(),1) if frame else []
+        rows = self.instructions(frame.GetPC(), 1) if frame and frame.GetFrameID() == 0 else []
         if rows and rows[0]['mn'] in INDIRECT:
             self._step = (self.dbg.process.GetStopID(),frame.GetThread().GetThreadID(),frame.GetPC(), self.dbg.read_memory(frame.GetPC(),4))
         else:
@@ -354,11 +402,11 @@ class CodeNavigation:
             raise ValueError('Ambiguous module name. Select the full module path.')
         raise ValueError('Module is not loaded')
 
-    def symbols(self,query='',module=None,offset=0):
+    def symbols(self, query='', module=None, offset=0, *, limit=500):
         mod = self.module(module)
         total = mod.GetNumSymbols()
-        if offset<0 or offset>total or len(query)>1024:
-            raise ValueError('Invalid symbol query or offset')
+        if not isinstance(query, str) or len(query) > 1024 or not 0 <= offset <= total or not 1 <= limit <= 500:
+            raise ValueError('Use a valid symbol offset, up to 1024 search characters and a limit of 1–500.')
         rows, scanned = [], 0
         needle = query.casefold()
         filename = mod.GetFileSpec().GetFilename()
@@ -373,7 +421,7 @@ class CodeNavigation:
             rows.append({'name':name,'addr':address,'module':filename,
                          'kind':{lldb.eSymbolTypeCode:'code',lldb.eSymbolTypeData:'data',
                                  lldb.eSymbolTypeTrampoline:'import stub'}.get(symbol.GetType(),'other')})
-            if len(rows) == 500: break
+            if len(rows) == limit: break
         return {'rows':rows,'next':offset+scanned,'complete':offset+scanned>=total,'total':total}
 
     def references(self,address,module=None,offset=0):

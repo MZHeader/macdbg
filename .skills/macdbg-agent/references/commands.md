@@ -26,17 +26,22 @@ See [Investigations](../../../docs/investigations.md) for comparison, notes exch
 | `select_thread` | `{"thread_id":1234}`; use `tid`, not the display index. |
 | `backtrace` | `frames[]`: `index`, `pc`, `function`, `module`. |
 | `modules` | Each row gives `name`, `path`, image header load address in `base`, sum of loaded section sizes in `size`, and `triple`. |
-| `disasm` | `{"addr":"0x100004000","count":32}` → `instructions[]`. Omit the address for the current PC. Use a 4-byte aligned address and a count of 1–4096. The window stays inside the containing function or section when resolved. |
+| `disasm` | `{"addr":"0x100004000","count":32}` → `instructions[]`. Omit the address for the selected frame's PC. Use a 4-byte aligned address and a count of 1–4096. The window stays inside the containing function or section when resolved. |
+| `instruction` | Omit arguments for the selected frame or pass `{"addr":"main+4"}`. Check `live`, `location`, `mn`, `ops`, `lines` and `links`. See [Code navigation](#code-navigation). |
 | `read_memory` | `{"addr":"0x100004000","size":64}` → `hex`, `bytes_read`, `complete`, optional `ascii`. Read 1 byte to 16 MiB per request while stopped. |
 | `write_memory` | `{"addr":"0x100004000","hex":"00000000"}`. Changes live memory; restart reloads the binary. |
 | `write_register` | `{"name":"w8","value":0}`. |
 | `set_pc` | `{"addr":"0x100004000"}`; changes PC without running. |
 | `memory_search` | `{"needle_ascii":"marker","scope":"target","max_hits":16,"budget_bytes":16777216}` → hex-string `hits[]`, `bytes_scanned`. `needle_hex` and `scope:"all"` are alternatives. |
-| `extract_strings` | `{"min_len":5}` → `strings[]` with `addr`, `text` and `encoding` from executable sections. |
+| `extract_strings` | `{"min_len":5,"query":"example","offset":0,"limit":50}` → `strings[]` with `addr`, `text` and `encoding`. The case-insensitive substring filter runs before paging. `offset` counts matches. `limit` accepts 1–4,000. Omit it for all remaining matches. |
 | `scan_live_strings` | `{"min_len":8,"budget_bytes":16777216}` → same shape; live process memory, usually while stopped. |
 
-`step_in`, `step_over`, and `step_out` accept `--timeout 15`. Source-level
-`step_in_source` / `step_over_source` are refused by cloak and timing modes.
+`step_in`, `step_over`, and `step_out` accept `--timeout 15`. In stripped
+code, Step Over can use the return address verified at callee entry. Step Out
+can use the same evidence immediately after Step Into if the stop, frame
+and registers still match. If LLDB cannot unwind and no verified return is
+available, Step Out returns `ok:false`. Check `status` before resuming.
+Source-level `step_in_source` / `step_over_source` are refused by cloak and timing modes.
 After stepping out of a decoder, inspect `registers`, then read the returned
 buffer using its pointer and a verified length. Memory reads can be short;
 check the returned hex length before treating a buffer as complete.
@@ -53,6 +58,68 @@ ellipsis marks an incomplete preview. Verify important bytes with `read_memory`.
 LLDB can lose its selected frame after an interrupt. `registers` selects a valid
 thread when necessary; alternatively use `threads` and `select_thread` before
 requesting a backtrace. An empty frame list alone does not prove the process exited.
+
+## Code navigation
+
+Pause and wait for the stop before querying code. These commands leave the
+selected frame and live PC unchanged. `instruction`, `graph` and `references`
+default to the selected frame's PC. Supply either `addr` or `address` for a
+number, symbol, `module!symbol`, integer register or an offset such as
+`$pc+4`. Instruction and graph addresses must be 4-byte aligned.
+The four navigation commands report `run_id`, `stop_id`, `thread_id`,
+`pc`, `frame_index` and `frame_pc`. Keep 64-bit register values as hex
+strings when passing them between tools.
+
+```sh
+./agent.sh cmd inspect instruction
+./agent.sh cmd inspect symbols --json '{"query":"main","limit":20}'
+./agent.sh cmd inspect references --json '{"addr":"main"}'
+./agent.sh cmd inspect graph --json '{"addr":"$pc","limit":128}'
+./agent.sh cmd inspect extract_strings --json '{"query":"example","limit":50}'
+```
+
+For `instruction`, `live:true` requires frame zero at the live PC. Known
+calls provide `arguments[]` with `name`, `register`, `value` and `preview`.
+Unknown calls provide `call_registers[]`. Values are hex strings or null
+when unavailable. The `memory` object includes `address`, `access`, `size`,
+`hex`, `bytes_read` and `complete`. Store previews show bytes before the write.
+For an indirect branch, `target_value` preserves the raw register and
+`target` gives the destination preview when available. Only a verified
+step establishes an observed edge.
+
+| Command | Paging and coverage |
+| --- | --- |
+| `symbols` | `rows[]` contains names, addresses, modules and kinds. `query` is a case-insensitive substring. `limit` is 1–500. `offset` counts symbols scanned, including nonmatches. |
+| `references` | `rows[]` reports source `addr`, `target` and evidence `kind`. `offset` counts bytes in the module's code section. Pass the returned `address` as `expected_address` on the next page to detect a changed expression. Check `coverage_complete` even on the last page. |
+| `graph` | Returns `blocks`, `edges`, `coverage` and `truncated`. `limit` is 16–16,384 instructions. Omit `offset` for the selected page. `previous` and `next` are byte offsets from `start`. A null edge destination is unresolved. |
+
+Symbols and references default to the executable. Use `module` for another
+loaded image, preferably its full path. Keep the same query and pass `next`
+as `offset` until `complete` is true, or until `next` is null for graphs.
+An empty page can have a successor. Restart paging if the run, stop, thread
+or inspected frame changes.
+
+## Instruction history
+
+Start recording at a stop. `instruction_trace_run` executes instructions.
+Use frame zero and set both a step budget and a time budget.
+
+```sh
+./agent.sh cmd inspect instruction_trace --json '{"action":"start","vectors":true}'
+./agent.sh cmd inspect instruction_trace_run --json '{"count":8,"seconds":5}'
+./agent.sh cmd inspect instruction_trace --json '{"action":"query","offset":0,"limit":20}'
+./agent.sh cmd inspect instruction_trace --json '{"action":"stop"}'
+```
+
+Check the returned event after a run. `count` accepts 1–100,000 and
+`seconds` accepts a positive value up to 300. An optional `until` takes
+an aligned numeric address. The run can stop early at a breakpoint.
+Use `instruction_trace` without arguments for status. Query pages contain
+`rows`, `next` and `complete`. Use `{"action":"read","index":1}` for one
+record. The record count includes events as well as instructions.
+Only `outcome:"stepped"` confirms completion. A gap means intervening
+instructions were not recorded. See [Instruction history](../../../docs/historical-debugging.md)
+for filters, saved logs and export.
 
 ## Breakpoints
 
@@ -101,7 +168,7 @@ Continue lets the call proceed. See [coverage limits](../../../docs/analysis-sto
 ## Tracing
 
 Use `tracer_enable` with `{"preset":"environment"}` to observe system and environment queries.
-Check `tracer_config.active_hooks` for `state`, `resolved` and `locations`.
+Check `tracer_config.active_hooks` for `state`, `resolved`, `locations` and `lldb_hits`.
 `locations` counts known addresses, including disabled sites. `resolved` counts
 installed sites. States are `ready`, `pending`, `partial`, `disabled` and `missing`.
 A named query records the key.
@@ -120,9 +187,19 @@ Enable before the calls you want to observe; nothing is captured retroactively.
 Each hit has `n`, `category` (`FILE`, `NET`, `PROC`), `call`, timestamp, PID/TID,
 caller location and raw argument registers. By default the trace records API entry.
 Request `"returns":true` for supported file and network results.
-Reuse the highest `n` as the next `since`
-cursor. The response retains the latest 2,000 hits; check `first_available` for a
-gap and read `path` for the full JSONL log. `total` counts all recorded hits.
+LLDB counts breakpoint hits before caller filtering. One operation can
+produce multiple entry stops. Pair entries and returns by `epoch`, `pid` and
+`invocation`. If a task moved threads, the return's `tid` identifies the
+return thread and `entry_tid` preserves the original thread.
+
+In `trace_hits`, `unconfirmed_peers` counts threads seen at trace sites
+without a confirmed hit. Check `hits[].unconfirmed_threads` for their TIDs
+and PCs. These observations do not increase `total`.
+
+Reuse the highest `n` as `since` within the same `epoch`. Reset the cursor
+when the epoch changes. The live window holds up to 2,000 events and can
+evict large entries sooner. If `first_available` exceeds `since + 1`, use
+`path` for the full JSONL log.
 Hardware mode preserves code bytes but has finite
 slots. A resume response's `console` also contains stop/defense diagnostics.
 

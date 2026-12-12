@@ -19,6 +19,7 @@ it does not isolate filesystem or network access.
 ./agent.sh start --session inspect /path/to/program arg1
 ./agent.sh cmd inspect status
 ./agent.sh cmd inspect registers
+./agent.sh cmd inspect instruction
 ./agent.sh cmd inspect disasm --json '{"count":32}'
 ```
 
@@ -26,6 +27,8 @@ it does not isolate filesystem or network access.
 sessions from old records. `logs` prints plain text. Other commands return JSON objects.
 Choose an unused session name. Start returns `session`, daemon `pid`, and `boot`;
 check `ok` and `boot.event` before proceeding. A normal launch stops at entry.
+After updating macdbg, start a fresh session to load the new commands.
+The `restart` command relaunches the target in the same daemon.
 For a target that exits early, put `--pause-on-exit` before the executable.
 Check `boot.stop.reason` for `before_exit` before assuming main was reached.
 See [Inspection stops](references/commands.md#inspection-stops) for retained frames and query pauses.
@@ -37,6 +40,27 @@ For an existing process, use `start --session inspect --attach 1234` without a
 program path. Put `--session`, `--attach`, and `--boot-timeout` before the program;
 anything after its path is a target argument. Use short session names made from
 letters, digits, `_`, and `-`, starting with a letter (maximum 40 characters).
+
+## Read a stop
+
+Use `instruction` for the selected instruction, call arguments and memory
+operands. Check `live` before interpreting register-dependent values. `pc` is
+the live program counter. `frame_pc` belongs to the inspected frame. At an
+unknown call, `call_registers` shows x0–x7 without guessing a signature.
+
+Use [Code navigation](references/commands.md#code-navigation) for `symbols`,
+`references` and `graph`. For a large image, pass `query` and `limit` to
+`extract_strings`. Use the command's own `next` cursor when paging.
+
+Use `step_in`, `step_over` or `step_out` for a single action. Check the event
+and PC after each step. In stripped code, Step Out can use a verified return
+immediately after Step Into. If the caller is unknown, the command can fail
+with the process still paused.
+
+Use `instruction_trace` for [instruction history](references/commands.md#instruction-history).
+Only `instruction_trace_run` advances execution among the recording commands.
+For API tracing, compare `tracer_config.active_hooks[].lldb_hits` with the
+recorded events and check `trace_hits.unconfirmed_peers` for possible gaps.
 
 ## Configure before continuing
 
@@ -95,10 +119,11 @@ call is still in flight in another client, let that call return the stop instead
 of sending a second wait. Handle the returned event: the target can exit before
 the interrupt arrives. Check `process_state` before inspecting frames.
 
-On resume commands, `--timeout` bounds the wait for a stop, not execution time.
-Omitting it waits indefinitely. On other commands it bounds only the client's
-response wait (60 seconds by default); a timed-out memory scan can still occupy
-the daemon. Prefer bounded scans. See [Commands](references/commands.md).
+For ordinary resumes, `--timeout` bounds the wait for a stop. Execution can
+continue after the timeout. Omitting it waits indefinitely. Use `seconds` in
+the JSON for `instruction_trace_run`. On inspection commands, `--timeout` bounds
+the client's response wait (60 seconds by default). A timed-out memory scan can
+still occupy the daemon. Prefer bounded scans. See [Commands](references/commands.md).
 
 The daemon accepts `status` and `interrupt` from a second client during a resume
 wait. Other concurrent commands return `session busy`. During a slow ordinary

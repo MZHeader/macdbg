@@ -64,3 +64,50 @@ def resolve(debugger, expression, *, frame=None):
             raise ValueError("Invalid register, address or unresolved offset.")
         raise UnknownSymbol("No match. Use a symbol, $register, or address with an optional +/- offset.")
     return list(result.values())
+
+
+def resolve_one(debugger, expression, *, frame=None):
+    """Resolve a single address without executing an LLDB expression."""
+    if type(expression) not in (int, str):
+        raise ValueError('Choose an integer address, register or symbol.')
+    found = resolve(debugger, expression, frame=frame)
+    if len(found) != 1:
+        raise ValueError('Ambiguous address. Select a specific symbol or numeric address.')
+    return int(found[0]['addr'], 16)
+
+
+def code_location(debugger, address):
+    """Describe the viewed address without changing the selected thread or PC."""
+    import lldb
+    target = debugger.target
+    resolved = target.ResolveLoadAddress(address)
+    module = resolved.GetModule()
+    result = dict(address=hex(address), kind='unknown', module='', symbol='', offset=None)
+    if not module.IsValid():
+        region = lldb.SBMemoryRegionInfo()
+        error = debugger.process.GetMemoryRegionInfo(address, region)
+        if (error.Success() and region.IsMapped() and region.IsExecutable()
+                and region.GetRegionBase() <= address < region.GetRegionEnd()):
+            result['kind'] = 'mapped' if region.GetName() else 'anonymous'
+            result['module'] = region.GetName() or 'Executable memory'
+            result['offset'] = hex(address - region.GetRegionBase())
+        return result
+    spec = module.GetFileSpec()
+    path = str(spec)
+    if spec == target.GetExecutable():
+        kind = 'target'
+    elif path.startswith(('/System/Library/', '/usr/lib/', '/System/Volumes/Preboot/Cryptexes/OS/usr/lib/',
+                          '/System/Volumes/Preboot/Cryptexes/OS/System/Library/')):
+        kind = 'system'
+    else:
+        kind = 'library'
+    result.update(kind=kind, module=spec.GetFilename() or path, path=path)
+    start = module.GetObjectFileHeaderAddress().GetLoadAddress(target)
+    for symbol in (resolved.GetFunction(), resolved.GetSymbol()):
+        if symbol.IsValid() and symbol.GetName():
+            result['symbol'] = symbol.GetName()
+            start = symbol.GetStartAddress().GetLoadAddress(target)
+            break
+    if start <= address:
+        result['offset'] = hex(address - start)
+    return result
