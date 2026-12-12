@@ -71,11 +71,12 @@ class DocumentationContractTests(unittest.TestCase):
         self.assertTrue(CLAUDE_SKILL.samefile(CODEX_SKILL))
         self.assertTrue(CLAUDE_SKILL.samefile(CANONICAL_SKILL))
 
-    def test_readme_documents_analysis_cloak_contract(self):
-        for term in ("Analysis cloak", "entry point", "Hardware breakpoints"):
-            self.assertIn(term, README_SOURCE)
+    def test_agent_reference_documents_analysis_cloak_contract(self):
+        self.assertIn("(.skills/macdbg-agent/references/commands.md)", README_SOURCE)
+        self.assertIn("(references/defenses.md)", AGENT_SKILL_SOURCE)
         reference = (CANONICAL_SKILL.parent / "references/defenses.md").read_text()
-        for term in ("analysis_cloak", "hardware breakpoints", "fork-tree"):
+        self.assertRegex(reference, r"(?m)^\| `analysis_cloak` \| .*\bentry\b")
+        for term in ("hardware breakpoints", "fork-tree"):
             self.assertIn(term, reference)
 
     def test_agent_skill_documents_analysis_cloak_command(self):
@@ -99,7 +100,9 @@ class DocumentationContractTests(unittest.TestCase):
         self.assertNotIn('"tui"', PYPROJECT_SOURCE)
 
     def test_gui_readme_uses_repository_root_app_path(self):
-        self.assertIn("produces macdbg.app", GUI_README_SOURCE)
+        self.assertIn("(GUI/README-GUI.md)", README_SOURCE)
+        self.assertIn("open macdbg.app --args", GUI_README_SOURCE)
+        self.assertIn("GUI/build_app.sh", GUI_README_SOURCE)
         self.assertNotIn("GUI/macdbg.app", GUI_README_SOURCE)
 
 
