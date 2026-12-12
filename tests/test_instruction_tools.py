@@ -3,11 +3,28 @@ import unittest
 from macdbg.core.arm64_operands import memory_access
 from macdbg.core.assembly import assemble, relative_instruction
 from macdbg.core.code_flow import reference_candidates
+from macdbg.core.disasm import DisasmRow, _annotate_pairs
 from macdbg.core.patch_export import normalized
 from macdbg.core.state import Patch
 
 
 class InstructionToolsTests(unittest.TestCase):
+    def test_static_hints_use_only_known_offsets_and_respect_writeback(self):
+        def hint(*instructions):
+            ops = [('adrp', 'x8, 0x100008000'), *instructions]
+            rows = [DisasmRow(0x100000000+i*4, b'', mn, args, '', False)
+                    for i, (mn, args) in enumerate(ops)]
+            _annotate_pairs(rows, lambda *_: b'fixture\0', None)
+            return rows[-1].inline_hint
+        self.assertEqual(hint(('ldr', 'x0, [x8], #8')), 'load @ 0x100008000  "fixture"')
+        self.assertIn('0x100008010', hint(('ldr', 'x0, [x8, #16]!')))
+        self.assertIn('0x100009000', hint(('add', 'x0, x8, #1, lsl #12')))
+        for op in ('ldr', 'add'):
+            arg = 'x0, [x8, x3, lsl #3]' if op == 'ldr' else 'x0, x8, x3, lsl #3'
+            self.assertEqual(hint((op, arg)), '')
+        for barrier in (('mov', 'w8, #1'), ('bl', '0x100002000')):
+            self.assertEqual(hint(barrier, ('ldr', 'x0, [x8, #16]')), '')
+
     def test_memory_addressing_sign_extension_pairs_and_postindex(self):
         regs={'x0':'0x1000','x1':'0xffffffff'}
         self.assertEqual(memory_access('ldr','x2, [x0, w1, sxtw #3]',regs)['address'],'0xff8')

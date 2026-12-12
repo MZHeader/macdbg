@@ -48,6 +48,30 @@ class InstructionTraceIntegrationTests(unittest.TestCase):
         self.assertIn('1122334455667788', content)
         self.assertEqual(self.session.dbg.pc(), before_pc)
         self.assertEqual(os.stat(self.trace.path).st_mode & 0o777, 0o600)
+        with self.assertRaisesRegex(ValueError, 'Already at'):
+            self.trace.begin_run(until=before_pc)
+        self.assertEqual(self.trace.path, saved.path)
+        self.assertFalse(self.trace.enabled)
+        self.assertEqual(self.trace.read(1), row)
+
+    def test_access_filters_require_completion_and_unicode_search_round_trips(self):
+        self.trace.start()
+        for outcome in ('interrupted', 'stepped'):
+            self.trace._append(dict(type='instruction', pc='0x1000', registers={},
+                                    symbol='Café', outcome=outcome, memory=[
+                                        dict(access=kind, address='0x2000', size=4)
+                                        for kind in ('write','read')]))
+        self.trace.stop()
+        saved = InstructionTrace(self.session.dbg)
+        saved.open(self.trace.path)
+        for access in ('read', 'write'):
+            for address in (None, 0x2002):
+                page = saved.query(access=access, address=address)
+                self.assertEqual([row['n'] for row in page['rows']], [2])
+            self.assertEqual(saved.query(access=access, before=2)['rows'], [])
+        self.assertEqual([row['n'] for row in saved.query(text='CAFÉ')['rows']], [1, 2])
+        self.assertEqual([r['n'] for r in saved.query(text='café', before=3)['rows']], [2, 1])
+        self.assertFalse(saved.query(offset=1000)['rows'])
 
     def test_automatic_trace_is_bounded_and_continue_creates_a_gap(self):
         result = self.session.dispatch('instruction_trace_run', {'count': 4, 'seconds': 10})

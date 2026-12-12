@@ -10,6 +10,16 @@ from macdbg.core.trace_log import TraceLog
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_image_string_offsets_include_padding_and_surrogate_pairs(self):
+        for wide, codec in ((False, 'utf-8'), (True, 'utf-16-le')):
+            first = 'Ā-first-😀'
+            second = '東京-second'
+            data = ('\0' * 512 + first + '\0\0' + second + '\0incomplete').encode(codec)
+            rows = list(scanning.image_strings(data, 0x4000, minimum=5, wide=wide))
+            self.assertEqual([text for _, text, _ in rows], [first, second])
+            for addr, text, _ in rows:
+                self.assertEqual(data.find(text.encode(codec)), addr - 0x4000)
+
     def test_finder_arguments_preserve_target_options(self):
         tail = ['--stop-at', 'loader', '/bin/fixture', '-AppleLanguages', '(en)',
                 '-NSFoo', 'YES', '-psn_12', 'two words']

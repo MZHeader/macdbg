@@ -15,6 +15,7 @@ from macdbg.core import state as state_store
 from macdbg.core.address import resolve
 from macdbg.core.breakpoints import validate_hardware_capacity, hardware_breakpoint_capacity, hardware_usage
 from macdbg.core.code_navigation import CodeNavigation
+from macdbg.core.registers import edit_bytes, integer_bits, register_bytes
 
 
 DEFAULTS = {'ui_zoom':100, 'font_size':13, 'left_percent':65, 'top_percent':60, 'console_height':180,
@@ -189,7 +190,8 @@ class Workspace:
         if action=='instruction':
             from .snapshot import code_location
             address = self.address(args['address'])
-            return {**self.code.info(address), 'location':code_location(self.dbg, address)}
+            return {**self.code.info(address, allow_live=args.get('allow_live', True)),
+                    'location':code_location(self.dbg, address)}
         if action=='graph': return self.code.graph(self.address(args['address']),int(args.get('limit',1024)),int(args.get('offset',0)))
         if action=='symbols': return self.code.symbols(str(args.get('query','')),args.get('module'),int(args.get('offset',0)))
         if action=='references': return self.code.references(self.address(args['address']),args.get('module'),int(args.get('offset',0)))
@@ -205,7 +207,9 @@ class Workspace:
         if action=='watchpoint_save': return self.save_watchpoint(args)
         if action=='watchpoint_delete':
             self.dbg.target.DeleteWatchpoint(int(args['id'])); return self.breakpoints()
-        if action=='edit_memory': return self.edit_memory(self.address(args['address']),bytes.fromhex(args['hex']))
+        if action=='edit_memory':
+            expected = bytes.fromhex(args['expected']) if 'expected' in args else None
+            return self.edit_memory(self.address(args['address']), bytes.fromhex(args['hex']), expected)
         if action=='edit_register': return self.edit_register(args['name'],str(args['value']))
         if action=='undo': return self.undo()
         if action=='edit_history': return self.history()
@@ -251,7 +255,7 @@ class Workspace:
             raise RuntimeError('Could not save breakpoint state')
 
     def dump(self,address,size):
-        if not 1<=size<=4096 or address<0 or address+size>=1<<64: raise ValueError('Dump size must be 1–4096 bytes')
+        if not 1<=size<=4096 or address<0 or address+size>1<<64: raise ValueError('Dump size must be 1–4096 bytes')
         data = self.dbg.read_memory(address,size)
         annotations = []
         for offset in range(0,len(data)-7,8):
@@ -380,76 +384,43 @@ class Workspace:
         wp.SetEnabled(bool(args.get('enabled',True))); wp.SetCondition(str(args.get('condition','')) or None)
         return self.breakpoints()
 
-    def edit_memory(self,address,data):
+    def edit_memory(self, address, data, expected=None):
         self.stopped()
         if not 1<=len(data)<=4096: raise ValueError('Edit 1–4096 bytes at a time')
         before = self.dbg.read_memory(address,len(data))
         if len(before)!=len(data): raise ValueError('Cannot read all original bytes; edit refused')
+        if expected is not None and not before.startswith(expected):
+            raise ValueError('These bytes changed since the preview. Review the current memory before editing.')
         ok,message = self.dbg.write_memory(address,data)
-        if not ok:
-            if self.dbg.read_memory(address,len(data)) != before:
-                restored,reason = self.dbg.write_memory(address,before,track=False)
-                if not restored: raise RuntimeError(message+'; rollback failed: '+reason)
-            raise RuntimeError(message)
+        if not ok: raise RuntimeError(message)
         self.edits.append({'kind':'memory','address':address,'before':before.hex(),'after':data.hex(),
                            'stop':self.dbg.process.GetStopID()})
         self.edits = self.edits[-100:]
         self.dbg.record_event('EDIT', 'Debugger memory edit', address=hex(address), before=before.hex(), after=data.hex())
         return self.history()
 
-    def register_bytes(self,name):
-        register = self.dbg.frame().FindRegister(name)
-        if not register.IsValid() or not 1<=register.GetByteSize()<=16:
-            raise ValueError('Unsupported register')
-        error = lldb.SBError()
-        data = register.GetData().ReadRawData(error,0,register.GetByteSize())
-        if error.Fail(): raise RuntimeError('Cannot read register')
-        return bytes(data)
-
-    def write_register_bytes(self,name,data):
-        alias = re.fullmatch(r'([wsdqhb])(\d+)',name)
-        if alias and alias[1]=='w':
-            return self.write_register_bytes('x'+alias[2],data+b'\0'*4)
-        if alias and alias[1] in ('s','d','q','h','b'):
-            parent = 'v'+alias[2]
-            original = self.register_bytes(parent)
-            return self.write_register_bytes(parent,data+original[len(data):])
-        literal = ('"{'+' '.join('0x{:02x}'.format(b) for b in data)+'}"' if len(data)>8
-                   else hex(int.from_bytes(data,'little')))
-        result = lldb.SBCommandReturnObject()
-        self.dbg.ci.HandleCommand('register write {} {}'.format(name,literal),result,False)
-        if not result.Succeeded() or self.register_bytes(name)!=data:
-            raise RuntimeError(result.GetError() or 'Register write verification failed')
+    def register_bytes(self, name):
+        return register_bytes(self.dbg.frame(), name)
 
     def edit_register(self,name,value):
         self.stopped()
-        if not re.fullmatch(r'(?:[xwvsdqhb]\d+|pc|sp|fp|lr|cpsr|fpsr|fpcr)',name):
-            raise ValueError('Unknown register')
         before = self.register_bytes(name)
-        parent = ('x'+name[1:] if re.fullmatch(r'w\d+',name) else
-                  'v'+name[1:] if re.fullmatch(r'[sdqhb]\d+',name) else name)
-        parent_before = self.register_bytes(parent)
         if len(before)>8 or value.strip().startswith('{'):
             after = bytes.fromhex(value.strip().strip('{}').replace('0x',''))
         elif re.fullmatch(r'[sd]\d+',name) and not value.lower().startswith(('0x','-0x')):
             after = struct.pack('<f' if len(before)==4 else '<d',float(value))
         else:
-            number = int(value,0); bits=len(before)*8
-            if not -(1<<(bits-1))<=number<(1<<bits): raise ValueError('Value does not fit register width')
-            after = (number & ((1<<bits)-1)).to_bytes(len(before),'little')
+            number = integer_bits(int(value, 0), len(before) * 8)
+            after = number.to_bytes(len(before), 'little')
         if len(after)!=len(before): raise ValueError('Expected {} register bytes'.format(len(before)))
-        try:
-            self.write_register_bytes(name,after)
-        except Exception:
-            self.write_register_bytes(parent,parent_before)
-            raise
+        parent, parent_before, parent_after = edit_bytes(self.dbg, name, after)
         self.edits.append({'kind':'register','name':name,'register':parent,
-                           'before':parent_before.hex(' '),'after':self.register_bytes(parent).hex(' '),
+                           'before':parent_before.hex(' '),'after':parent_after.hex(' '),
                            'thread':self.dbg.frame().GetThread().GetThreadID(),
                            'stop':self.dbg.process.GetStopID()})
         self.edits = self.edits[-100:]
         self.dbg.record_event('EDIT', 'Debugger register edit', register=parent,
-                              before=parent_before.hex(), after=self.register_bytes(parent).hex())
+                              before=parent_before.hex(), after=parent_after.hex())
         return self.history()
 
     def history(self):
@@ -472,7 +443,7 @@ class Workspace:
             register = edit.get('register',edit['name'])
             current = self.register_bytes(register)
             if current!=bytes.fromhex(edit['after']): raise ValueError('Register changed since this edit; undo refused')
-            self.write_register_bytes(register,bytes.fromhex(edit['before']))
+            edit_bytes(self.dbg, register, bytes.fromhex(edit['before']))
             ok,message = True,''
         if not ok: raise RuntimeError(message)
         self.edits.pop()

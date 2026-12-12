@@ -57,7 +57,7 @@ class MemoryAnalysis:
         return rows
 
     def capture(self, address, size, label='snapshot'):
-        if not 0 < size <= self.SNAPSHOT_LIMIT or address < 0 or address + size >= 1 << 64:
+        if not 0 < size <= self.SNAPSHOT_LIMIT or address < 0 or address + size > 1 << 64:
             raise ValueError('snapshot size must be between 1 byte and 1 MiB at a valid address')
         if not self.debugger.process or self.debugger.process.GetState() != lldb.eStateStopped:
             raise ValueError('pause the target before capturing memory')

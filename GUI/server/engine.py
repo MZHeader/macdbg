@@ -20,7 +20,7 @@ from macdbg.core.session_controller import breakpoint_ids
 from macdbg.core.debugger import Debugger
 from macdbg.core.disasm import disasm_around, extract_addr
 from macdbg.core.events import EventPump, OutputEvent, StopEvent
-from macdbg.core.registers import collect as collect_regs, flag_layout_for, snapshot as reg_snapshot
+from macdbg.core.registers import collect as collect_regs, flag_layout_for, read_unsigned, snapshot as reg_snapshot
 from macdbg.core.state import Watch
 from macdbg.core.tracer import Tracer
 from macdbg.core.trace_log import TraceLog
@@ -66,7 +66,6 @@ class Engine:
         self._prev_regs: Dict[str, str] = {}
         self._register_context = None
         self._register_baseline = {}
-        self._annot_cache: Dict[str, str] = {}
         self._mem_follow: Optional[int] = None
         self._disasm_follow: Optional[int] = None
         self._trace_count = 0
@@ -269,7 +268,7 @@ class Engine:
         if not self.dbg.run or self.dbg.run.id != run_id:
             return
         try:
-            self._strings_bin = self.dbg.extract_strings(min_len=5, limit=4000)
+            self._strings_bin = self.dbg.extract_strings(min_len=5, limit=4000, with_encoding=True)
         except Exception as error:
             self._console("[strings] " + str(error), error=True)
             return
@@ -277,7 +276,7 @@ class Engine:
 
     def _strings_snapshot(self):
         """Send the string table only on change or subscriber reconnect."""
-        rows = [["bin", hex(a), len(s), s] for a, s in self._strings_bin]
+        rows = [["bin", hex(a), len(s), s, encoding] for a, s, encoding in self._strings_bin]
         rows.extend(["live", hex(a), len(s), s, hit['encoding'], hit['region']]
                     for (a, s), hit in zip(self._strings_live, self._string_scan.get('hits', [])))
         return {"t": "strings_snapshot", "run_id": self.dbg.run.id if self.dbg.run else None,
@@ -433,7 +432,7 @@ class Engine:
             state['code_location'] = snapshot.code_location(dbg, center if center is not None else pc)
         if dbg.target and pc:
             rows = disasm_around(dbg.target, pc, count=400, read_mem=dbg.read_memory,
-                                 center=center, frame=frame)
+                                 center=center, frame=None if self._view_frame else frame)
             comments = dict(dbg.state.comments) if dbg.state and not dbg._attached else {}
             if dbg.state and dbg.state.annotations:
                 for row in investigation.notes(dbg)['notes']:
@@ -453,7 +452,6 @@ class Engine:
         else:
             state["disasm"] = []
 
-        self._annot_cache.clear()
         # Refreshes at the same stop must not erase the last step's changes.
         context = (dbg.run.id if dbg.run else None, state['thread_id'], state['frame_index'], state['stop_id'])
         if context != self._register_context:
@@ -461,7 +459,7 @@ class Engine:
             self._register_baseline = self._prev_regs if prior and prior[:3] == context[:3] else {}
             self._register_context = context
         reg_rows = collect_regs(frame, self._register_baseline, read_mem=dbg.read_memory,
-                                target=dbg.target, annot_cache=self._annot_cache)
+                                target=dbg.target)
         state["registers"] = snapshot.regs_json(reg_rows)
         self._prev_regs = reg_snapshot(reg_rows)
         if not self._register_baseline:
@@ -471,7 +469,9 @@ class Engine:
         # Workspace.dump. Never read hidden tabs while building a stop event.
         follow = self._mem_follow if self._mem_follow is not None else pc
         state["memory"] = {"follow": follow, "width": self._memory_width} if follow else None
-        if follow and follow in self._search_hits:
+        if (follow and follow in self._search_hits and self._search_last
+                and state['process_state'] == 'stopped'
+                and dbg.read_memory(follow, len(self._search_last)) == self._search_last):
             state["memory"]["search"] = "hit {}/{}".format(
                 self._search_hits.index(follow) + 1, len(self._search_hits))
         state["saved_watches"] = ([{"slot":w.slot, "addr":w.addr} for w in dbg.state.watches]
@@ -499,7 +499,7 @@ class Engine:
         state['edit_history'] = self.workspace.history()
         if state['process_state']=='stopped':
             state['breakpoint_details'] = self.workspace.breakpoints()
-            state['instruction_info'] = self.workspace.code.info(pc) if pc else None
+            state['instruction_info'] = self.workspace.code.info(pc, allow_live=not self._view_frame) if pc else None
         state["trace_status"] = self._trace_status()
         return state
 
@@ -1003,17 +1003,7 @@ class Engine:
             self._emit_state()
 
     def _c_set_pc(self, a):
-        addr = self._addr(a)
-        if addr is None:
-            return
-        before = self.dbg.pc()
-        ok, msg = self.dbg.set_pc(addr)
-        if ok:
-            self.dbg.record_event('EDIT', 'Debugger register edit', register='pc',
-                                  before=hex(before), after=hex(addr))
-        self._console("[set-pc] " + (msg or "pc → {:#x}".format(addr)))
-        if ok:
-            self._emit_state()
+        return self._c_workspace({**a, 'action': 'edit_register', 'name': 'pc', 'value': a['addr']})
 
     # -- navigation
     def _c_follow_mem(self, a):
@@ -1025,7 +1015,15 @@ class Engine:
 
     def _c_resolve_address(self, a):
         from macdbg.core.address import resolve
-        return resolve(self.dbg, a.get("expression", ""))
+        frame = None
+        if self._view_frame:
+            key, index = self._view_frame
+            process = self.dbg.process
+            thread = process.GetSelectedThread()
+            if key != (process.GetProcessID(), process.GetStopID(), str(thread.GetThreadID())):
+                raise ValueError('The inspected frame changed.')
+            frame = thread.GetFrameAtIndex(index)
+        return resolve(self.dbg, a.get("expression", ""), frame=frame)
 
     def _c_follow_disasm(self, a):
         addr = self._addr(a)
@@ -1096,8 +1094,12 @@ class Engine:
 
     def _c_workspace(self, a):
         action = a.get('action','')
+        if self._resuming and action in ('edit_register', 'edit_memory', 'undo'):
+            raise ValueError('Wait for the next stop before editing.')
         if self._view_frame and action in ('edit_register', 'undo'):
             raise ValueError('Return to frame 0 to edit live registers')
+        if action == 'instruction':
+            a = {**a, 'allow_live': not self._view_frame}
         result = self.workspace.command(action,{k:v for k,v in a.items() if k!='action'})
         if action not in ('appearance','preferences','symbols','references','instruction','graph','dump','breakpoints','edit_history','save_launch','remove_launch'):
             self._emit_state()
@@ -1118,36 +1120,23 @@ class Engine:
         addr = self._addr(a)
         data = _parse_bytes(a.get("bytes", ""))
         if addr is None or data is None:
-            self._console("[mem] bad address or bytes", error=True)
-            return
-        self.workspace.edit_memory(addr,data)
-        self._emit_state()
+            raise ValueError('Invalid address or bytes')
+        return self._c_workspace({**a, 'action': 'edit_memory', 'address': addr, 'hex': data.hex()})
 
     def _c_write_reg(self, a):
-        if self._view_frame:
-            raise ValueError('Return to frame 0 to edit live registers')
-        name = a.get("name", "")
-        try:
-            v = int(str(a.get("value", "")), 0)
-        except ValueError:
-            self._console("[reg] bad value", error=True)
-            return
-        self.workspace.edit_register(name,str(v))
-        self._emit_state()
+        return self._c_workspace({**a, 'action': 'edit_register'})
 
     def _c_flip_flag(self, a):
-        if self._view_frame:
-            raise ValueError('Return to frame 0 to edit live flags')
         reg = a.get("reg", "")
-        bit = int(a.get("bit", 0))
+        bit = a.get("bit")
+        if reg != 'cpsr' or bit not in dict(flag_layout_for(reg)).values():
+            raise ValueError('Choose an ARM64 condition flag.')
+        self.workspace.stopped()
         frame = self.dbg.frame()
-        if not frame or not frame.IsValid():
-            return
-        r = frame.FindRegister(reg)
-        if not r.IsValid():
-            return
-        self.workspace.edit_register(reg,str(r.GetValueAsUnsigned() ^ (1 << bit)))
-        self._emit_state()
+        value = read_unsigned(frame, reg) if frame else None
+        if value is None:
+            raise ValueError('Condition flags are unavailable.')
+        return self._c_workspace({**a, 'action':'edit_register', 'name':reg, 'value':value ^ (1 << bit)})
 
     def _c_comment(self, a):
         if not self.dbg.state or not self.dbg.run:
@@ -1249,13 +1238,25 @@ class Engine:
             return
         if a.get('run_id') and a['run_id'] != self.dbg.run.id:
             raise ValueError('Refresh the memory map for this run')
-        v = (a.get("text") or "").strip()
+        if a.get('stop_id') is not None and a['stop_id'] != p.GetStopID():
+            self._console('[search] The stop changed. Reopen Find in Memory.', error=True)
+            return
+        v = (a.get("text") or "").lstrip()
         if not v:
             if not self._search_hits:
                 self._console("[search] no previous search", error=True)
                 return
-            self._search_pos = (self._search_pos + 1) % len(self._search_hits)
-            addr = self._search_hits[self._search_pos]
+            while self._search_hits:
+                self._search_pos = (self._search_pos + 1) % len(self._search_hits)
+                addr = self._search_hits[self._search_pos]
+                if self.dbg.read_memory(addr, len(self._search_last)) == self._search_last:
+                    break
+                self._search_hits.pop(self._search_pos)
+                self._search_pos -= 1
+            else:
+                self._console('[search] The previous results no longer match. Repeat the search.', error=True)
+                self._emit_state()
+                return
             self._mem_follow = addr
             self._console("[search] hit {}/{} at {:#x}".format(
                 self._search_pos + 1, len(self._search_hits), addr))
@@ -1265,7 +1266,7 @@ class Engine:
         if v.lower().startswith("all:"):
             scope, v = "all", v[4:].lstrip()
         needle = self._parse_needle(v)
-        if needle is None:
+        if not needle:
             self._console("[search] could not parse {!r}".format(v), error=True)
             return
         if 'addr' in a:
@@ -1294,17 +1295,19 @@ class Engine:
 
     @staticmethod
     def _parse_needle(v: str):
+        if v.lower().startswith("text:"):
+            return v[5:].encode()
         s = v.strip()
         if s.lower().startswith("0x"):
-            hx = s[2:]
-            if len(hx) % 2:
+            hx = s[2:].strip()
+            if len(hx.split()) == 1 and len(hx) % 2:
                 hx = "0" + hx
             try:
                 return bytes.fromhex(hx)
             except ValueError:
                 return None
         parts = s.split()
-        if parts and all(len(p) <= 2 and all(c in "0123456789abcdefABCDEF" for c in p)
+        if len(parts) > 1 and all(len(p) == 2 and all(c in "0123456789abcdefABCDEF" for c in p)
                          for p in parts):
             try:
                 return bytes(int(p, 16) for p in parts)
@@ -1869,7 +1872,6 @@ class Engine:
         self._resuming = False
         self._forget_stop_event_identity()
         self._prev_regs = {}
-        self._annot_cache = {}
         self._strings_bin = self._strings_live = []
         self._mem_follow = self._disasm_follow = None
         self._all_anti_requested = False
@@ -2097,8 +2099,8 @@ Engine._COMMANDS = {
     "kill": Engine._c_kill,
 }
 Engine._SYNC = {"complete", "list_processes", "resolve_address", "trace_export", 'analysis', 'defense', 'view_options', 'workspace', 'write_mem', 'write_reg'}
-Engine._SYNC.update(('instruction_trace', 'inspect_context', 'comment', 'restore_view'))
-Engine._SYNC.update(('debug_child', 'open_target', 'attach'))
+Engine._SYNC.update(('instruction_trace', 'instruction_trace_run', 'inspect_context', 'comment', 'restore_view'))
+Engine._SYNC.update(('debug_child', 'open_target', 'attach', 'flip_flag', 'set_pc'))
 Engine._DEFENSE_TOGGLES = {
     "pause_on_exit": Engine._t_pause_on_exit,
     "auto_clock": Engine._t_auto_clock,

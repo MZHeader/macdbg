@@ -7,6 +7,16 @@
     const work=(action,args={})=>u.cmdSync('workspace',{action,...args});
     let mounted=false, view='', state=null, page=0, next=0, cursor=0, total=0, request=0, selected=null;
     let historyPath=null,selectionRequest=0;
+    let filters='', previousPages=[];
+    function clearRecord(message) {
+      ++selectionRequest;
+      cursor=0;
+      selected=null;
+      u.historical(null);
+      $('#history-index').textContent='';
+      $('#history-detail').textContent=message;
+      for (const id of ['history-prev','history-next','history-live']) $('#'+id).disabled=true;
+    }
     function resultPath(result) {
       if(!result)return;
       const dlg=u.dialog('Saved file',`<p class="file-path">${esc(result.path)}</p>${result.note?`<p class="m-hint">${esc(result.note)}</p>`:''}`);
@@ -15,21 +25,42 @@
     }
     function status(result) {
       if(!result||!mounted)return;
-      if(result.path!==historyPath){historyPath=result.path;u.historical(null);page=0;next=0;cursor=0;selected=null;selectionRequest++;$('#history-detail').textContent='Select a record to inspect its historical state.';}
+      if(result.path!==historyPath){
+        ++request;
+        historyPath=result.path;
+        page=next=0;
+        previousPages=[];
+        filters='';
+        $('#history-table').replaceChildren();
+        clearRecord('Select a record to inspect its historical state.');
+      }
       total=result.total||0;
       $('#history-status').textContent=(result.recording?'Recording':'History')+' · '+total+' records'+(result.automatic?' · auto-stepping':'')+(result.error?' · '+result.error:'');
       $('#history-coverage').textContent=result.coverage||'';
       $('#history-file').textContent=result.path||'No recording yet';
       $('#history-position').max=Math.max(total,1);
+      $('#history-position').disabled=!total;
       $('#history-stop').disabled=!result.recording;
       $('#history-export').disabled=!total;
     }
-    async function loadHistory(offset=0) {
+    async function loadHistory(offset=0, move='refresh') {
       if(!mounted)return;
       const token=++request;
-      const result=await trace('query',{offset,limit:100,text:$('#history-search').value,address:$('#history-address').value||null,access:$('#history-access').value||null});
+      const query={text:$('#history-search').value,address:$('#history-address').value.trim()||null,access:$('#history-access').value||null};
+      const key=JSON.stringify(query);
+      if(key!==filters)offset=0;
+      const result=await trace('query',{offset,limit:100,...query});
       if(!result||token!==request)return;
-      status(result);page=offset;next=result.next;
+      status(result);
+      // Filtered pages may scan thousands of records to find 100 matches.
+      if(key!==filters || !offset)previousPages=[];
+      else if(move==='next')previousPages.push(page);
+      else if(move==='back')previousPages.pop();
+      if(move!=='refresh' || key!==filters || !result.rows.length)
+        clearRecord(result.rows.length?'Select a record.':result.complete?'No matching records.':'No matching records in this page. Continue to the next page.');
+      filters=key;
+      page=offset;
+      next=result.next;
       $('#history-more').disabled=result.complete;
       $('#history-page-back').disabled=offset===0;
       $('#history-table').innerHTML='<thead><tr><th>#</th><th>Thread</th><th>PC</th><th>Instruction / event</th><th>Result</th></tr></thead><tbody>'+result.rows.map(row=>`<tr data-record="${row.n}" class="${row.n===cursor?'selected':''}"><td>${row.n}</td><td>${row.thread||'—'}</td><td>${esc(row.pc||'—')}</td><td>${esc(row.type==='instruction'?row.mnemonic+' '+row.operands:row.category+' · '+row.message)}</td><td>${esc(row.outcome||'event')}</td></tr>`).join('')+'</tbody>';
@@ -46,10 +77,11 @@
       $$('#history-table [data-record]').forEach(row=>row.classList.toggle('selected',+row.dataset.record===index));
       $('#history-live').disabled=!result.location||!u.paused()||!state?.sample_hash||state.sample_hash!==state.instruction_trace?.sha256;
       const instruction=result.type==='instruction';
-      const registers=Object.entries(result.registers||{});
-      const registerTable=entries=>'<table class="grid"><thead><tr><th>Register</th><th>Before</th><th>After</th></tr></thead><tbody>'+entries.map(([name,value])=>`<tr class="${result.changes?.[name]?'trace-changed':''}"><td>${esc(name)}</td><td>${esc(value)}</td><td>${esc(result.changes?.[name]?.after||value)}</td></tr>`).join('')+'</tbody></table>';
+      const registers=window.MacdbgWorkspaceModel.historyRegisters(result);
+      const registerTable=entries=>'<table class="grid"><thead><tr><th>Register</th><th>Before</th><th>Next stop</th></tr></thead><tbody>'+
+        entries.map(({name,before,after,changed})=>`<tr class="${changed?'trace-changed':''}"><td>${esc(name)}</td><td>${esc(before??'unavailable')}</td><td>${esc(after??'unavailable')}</td></tr>`).join('')+'</tbody></table>';
       $('#history-detail').innerHTML=instruction?
-        `<div class="historical-banner">RECORDED STATE · ${esc(result.outcome)} · ${esc(result.timestamp)}<br/>${esc(result.note||'Browsing this record does not change the live process.')}</div><h3>${esc(result.pc+'  '+result.mnemonic+' '+result.operands)}</h3><p>${esc(result.module||'')} · ${esc(result.symbol||'')}<br/>Next PC: ${esc(result.next_pc||'unverified')} · bytes: ${esc(result.bytes||'')}${result.branch?'<br/>Branch: '+(result.branch.taken==null?'unverified':result.branch.taken?'taken':'not taken'):''}</p><h4>Register changes</h4>${registerTable(registers.filter(([name])=>result.changes?.[name]))}<h4>Captured memory</h4><p class="m-hint">${esc(result.memory_coverage||'')}</p>${(result.memory||[]).map(m=>`<div class="history-memory"><b>${esc(m.access)} ${esc(m.address)} · ${m.size} bytes</b><pre>before: ${esc(m.before||'unreadable')}${m.complete_before?'':' (partial)'}\nafter:  ${esc(m.after||'unavailable')}${m.complete_after?'':' (partial/unverified)'}</pre></div>`).join('')}<details><summary>All ${registers.length} recorded registers before → after</summary>${registerTable(registers)}</details>`:
+        `<div class="historical-banner">RECORDED STATE · ${esc(result.outcome)} · ${esc(result.timestamp)}<br/>${esc(result.note||'Browsing this record does not change the live process.')}</div><h3>${esc(result.pc+'  '+result.mnemonic+' '+result.operands)}</h3><p>${esc(result.module||'')} · ${esc(result.symbol||'')}<br/>Next PC: ${esc((result.after_thread!=null&&result.after_thread!==result.thread?null:result.next_pc)||'unverified')} · bytes: ${esc(result.bytes||'')}${result.branch?'<br/>Branch: '+(result.branch.taken==null?'unverified':result.branch.taken?'taken':'not taken'):''}</p><h4>Register changes</h4>${registerTable(registers.filter(r=>r.changed))}<h4>Captured memory</h4><p class="m-hint">${esc(result.memory_coverage||'')}</p>${(result.memory||[]).map(m=>`<div class="history-memory"><b>${esc(m.access)} ${esc(m.address)} · ${m.size} bytes</b><pre>before: ${esc(m.before||'unreadable')}${m.complete_before?'':' (partial)'}\nafter:  ${esc(m.after||'unavailable')}${m.complete_after && result.outcome==='stepped'?'':' (partial/unverified)'}</pre></div>`).join('')}<details><summary>All ${registers.length} recorded registers before → after</summary>${registerTable(registers)}</details>`:
         `<div class="historical-banner">RECORDED EVENT · ${esc(result.timestamp)}</div><pre>${esc(JSON.stringify(result,null,2))}</pre>`;
     }
     async function startRecording() {
@@ -65,7 +97,7 @@
     async function traceRun() {
       const until=$('#trace-until').value.trim();
       const result=await u.cmd('instruction_trace_run',{count:+$('#trace-count').value,seconds:+$('#trace-seconds').value,until:until||null});
-      if(result)u.toast('Tracing until the limit, stop address, breakpoint or exception. Pause cancels.');
+      if(result?.ok)u.toast('Tracing until the limit, stop address, breakpoint or exception. Pause cancels.');
     }
     async function assemble() {
       if(!u.paused()){u.toast('Pause the target before assembling.');return;}
@@ -125,7 +157,7 @@
       $('#history-record').onclick=startRecording;$('#history-run').onclick=traceRun;$('#history-pause').onclick=()=>u.cmd('interrupt');
       $('#history-stop').onclick=async()=>{const r=await trace('stop');status(r);loadHistory(page);};
       $('#history-find').onclick=()=>loadHistory(0);$('#history-search').onkeydown=e=>{if(e.key==='Enter')loadHistory(0);};
-      $('#history-more').onclick=()=>loadHistory(next);$('#history-page-back').onclick=()=>loadHistory(Math.max(0,page-100));
+      $('#history-more').onclick=()=>loadHistory(next,'next');$('#history-page-back').onclick=()=>loadHistory(previousPages.at(-1)??0,'back');
       $('#history-prev').onclick=()=>selectRecord(cursor-1);$('#history-next').onclick=()=>selectRecord(cursor+1);$('#history-position').onchange=()=>selectRecord(+$('#history-position').value);
       $('#history-live').onclick=async()=>{
         if(!selected?.location||!u.paused())return;

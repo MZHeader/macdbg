@@ -12,7 +12,11 @@ FRAMEWORKS := -framework CoreFoundation -framework IOKit
 .PHONY: all clean
 all: $(BUILD)/workflow_fixture
 all: $(BUILD)/ui_fixture
+all: $(BUILD)/register_fixture
 all: $(BUILD)/environment_fixture
+
+$(BUILD)/register_fixture: register_fixture.S | $(BUILD)
+	clang $(CFLAGS) $< -o $@
 
 $(BUILD)/environment_fixture: environment_fixture.c | $(BUILD)
 	clang $(CFLAGS) -framework SystemConfiguration -framework CoreFoundation $< -o $@

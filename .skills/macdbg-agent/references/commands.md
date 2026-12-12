@@ -21,7 +21,7 @@ See [Investigations](../../../docs/investigations.md) for comparison, notes exch
 
 | Command | Arguments / result |
 | --- | --- |
-| `registers` | `registers[]`: `name`, hex-string `value`, `annotation`. Check annotations for pointed-to strings/data. |
+| `registers` | Each row has `name`, `value` and `annotation`. Integer values are hex strings. Floating-point aliases use LLDB's display format. SIMD vectors show 16 hex bytes in LLDB byte order. |
 | `threads` | `threads[]`: `tid`, `index`, `name`, `pc`, `function`. |
 | `select_thread` | `{"thread_id":1234}`; use `tid`, not the display index. |
 | `backtrace` | `frames[]`: `index`, `pc`, `function`, `module`. |
@@ -32,7 +32,7 @@ See [Investigations](../../../docs/investigations.md) for comparison, notes exch
 | `write_register` | `{"name":"w8","value":0}`. |
 | `set_pc` | `{"addr":"0x100004000"}`; changes PC without running. |
 | `memory_search` | `{"needle_ascii":"marker","scope":"target","max_hits":16,"budget_bytes":16777216}` → hex-string `hits[]`, `bytes_scanned`. `needle_hex` and `scope:"all"` are alternatives. |
-| `extract_strings` | `{"min_len":5}` → `strings[]` with `addr`, `text`; executable sections. |
+| `extract_strings` | `{"min_len":5}` → `strings[]` with `addr`, `text` and `encoding` from executable sections. |
 | `scan_live_strings` | `{"min_len":8,"budget_bytes":16777216}` → same shape; live process memory, usually while stopped. |
 
 `step_in`, `step_over`, and `step_out` accept `--timeout 15`. Source-level
@@ -40,6 +40,11 @@ See [Investigations](../../../docs/investigations.md) for comparison, notes exch
 After stepping out of a decoder, inspect `registers`, then read the returned
 buffer using its pointer and a verified length. Memory reads can be short;
 check the returned hex length before treating a buffer as complete.
+
+At a call, `x0`–`x7` show the current integer and pointer registers. They do
+not establish a function's signature or argument count. Pointer hints follow
+up to two additional pointers and preview up to 64 bytes per address. A trailing
+ellipsis marks an incomplete preview. Verify important bytes with `read_memory`.
 
 LLDB can lose its selected frame after an interrupt. `registers` selects a valid
 thread when necessary; alternatively use `threads` and `select_thread` before

@@ -157,50 +157,92 @@ def handle_defenses(debugger, log):
 
 
 def log_trace_stop(debugger, tracer, emit):
-    """Record trace events. Return false if the stop should remain visible."""
+    """One all-stop event can contain independent hits on several threads."""
     from .tracer import ENVIRONMENT_QUERIES
     process = debugger.process
     if not process or not process.IsValid():
         return False
-    thread = process.GetSelectedThread()
-    if not thread or not thread.IsValid() or thread.GetStopReason() != lldb.eStopReasonBreakpoint:
+    selected = process.GetSelectedThread()
+    if not selected or not selected.IsValid():
         return False
-    ids = breakpoint_ids(thread)
-    matched = any(tracer.is_trace_bp(bid) for bid in ids)
-    if not matched:
+    selected_id = selected.GetThreadID()
+    stop_id = process.GetStopID()
+    visible = query = None
+    hits = []
+    # Snapshot IDs before consuming any return sites shared by several threads.
+    for thread in process:
+        reason = thread.GetStopReason()
+        if reason in (lldb.eStopReasonInvalid, lldb.eStopReasonNone):
+            continue
+        if reason == lldb.eStopReasonSignal and thread.GetStopReasonDataCount():
+            # All-stop can include a pending runtime signal on a peer thread.
+            # Honor the current LLDB policy without changing signal delivery.
+            signals = process.GetUnixSignals()
+            signo = thread.GetStopReasonDataAtIndex(0)
+            if signals.IsValid() and signals.GetSignalAsCString(signo) and not signals.GetShouldStop(signo):
+                continue
+        if reason != lldb.eStopReasonBreakpoint:
+            if visible is None:
+                visible = thread
+            continue
+        ids = breakpoint_ids(thread)
+        current = thread.GetThreadID() == selected_id
+        if not ids:
+            continue
+        if not all(tracer.is_trace_bp(bid) for bid in ids):
+            if visible is None or current:
+                visible = thread
+        if not any(tracer.is_trace_bp(bid) for bid in ids):
+            continue
+        # A custom binding can change target state. Do not apply it on a
+        # different thread as a side effect of collecting a passive event.
+        if not current and any(bid in tracer._binding_bps for bid in ids):
+            if visible is None:
+                visible = thread
+            continue
+        hits.append((thread, ids, current))
+
+    if not hits:
         return False
-    # Retain proof of a passive hardware trace stop that has already been
-    # observed. Darwin can next report the same site without its logical ID.
-    if len(ids) == 1 and not debugger.in_user_step():
-        bp = debugger.target.FindBreakpointByID(ids[0])
-        pc = thread.GetFrameAtIndex(0).GetPC()
-        code = debugger.read_memory(pc, 4)
-        if bp.IsValid() and bp.IsHardware() and len(code) == 4:
-            debugger._traced_hardware_stop = (process.GetUniqueID(), process.GetStopID(),
-                thread.GetThreadID(), pc, code, ids[0])
-    for hit in tracer.return_hits(thread, process):
-        emit(hit.category, hit.call, hit.details)
-    bid = next((bid for bid in ids if bid in tracer._bp_to_name), None)
-    if bid is not None:
+    if visible is None and len(hits) == 1 and hits[0][2] and len(hits[0][1]) == 1 and not debugger.in_user_step():
+        # Retain proof for Darwin's subsequent location-less hardware stop.
+        bid = hits[0][1][0]
+        bp = debugger.target.FindBreakpointByID(bid)
+        if bp.IsValid() and bp.IsHardware():
+            pc = selected.GetFrameAtIndex(0).GetPC()
+            code = debugger.read_memory(pc, 4)
+            if len(code) == 4:
+                debugger._traced_hardware_stop = (process.GetUniqueID(), stop_id, selected_id, pc, code, bid)
+
+    for thread, ids, current in hits:
+        for hit in tracer.return_hits(thread, process):
+            emit(hit.category, hit.call, {**hit.details, 'stop_id':stop_id})
+        bid = next((bid for bid in ids if bid in tracer._bp_to_name), None)
+        if bid is None:
+            continue
         hit = tracer.hit_from(thread.GetFrameAtIndex(0), process, bp_id=bid)
-        if hit is not None:
-            if (tracer.pause_on_query and hit.details.get('symbol') in ENVIRONMENT_QUERIES
-                    and not debugger.in_user_step() and len(ids) == 1):
-                # Frameworks can perform dozens of nested queries. Only pause
-                # when LLDB can attribute frame 1 to the main executable.
-                caller = thread.GetFrameAtIndex(1)
-                if (caller.IsValid() and caller.GetModule().GetFileSpec()
-                        == debugger.target.GetExecutable()):
-                    context = debugger.process_call_context(thread)
-                    if 'call_site' in context:
-                        hit.details['call_site'] = hex(context['call_site'])
-                    debugger.query_stop = dict(context, stop_id=process.GetStopID(),
-                                               reason='environment_query', symbol=hit.details['symbol'],
-                                               text='[stop] ' + hit.call)
-                    emit(hit.category, hit.call, hit.details)
-                    return False
-            emit(hit.category, hit.call, hit.details)
-    return True
+        if hit is None:
+            continue
+        if (tracer.pause_on_query and hit.details.get('symbol') in ENVIRONMENT_QUERIES
+                and not debugger.in_user_step() and len(ids) == 1):
+            caller = thread.GetFrameAtIndex(1)
+            if caller.IsValid() and caller.GetModule().GetFileSpec() == debugger.target.GetExecutable():
+                context = debugger.process_call_context(thread)
+                if 'call_site' in context:
+                    hit.details['call_site'] = hex(context['call_site'])
+                if query is None or current:
+                    query = thread, dict(context, stop_id=stop_id, reason='environment_query',
+                                         symbol=hit.details['symbol'], text='[stop] ' + hit.call)
+        emit(hit.category, hit.call, {**hit.details, 'stop_id':stop_id})
+
+    if visible is None and query is not None:
+        visible, debugger.query_stop = query
+    if visible is not None:
+        if visible.GetThreadID() != selected_id and not debugger.in_user_step():
+            process.SetSelectedThread(visible)
+        return False
+    return any(current for _, _, current in hits)
+
 
 def describe_stop(debugger) -> dict:
     process = debugger.process

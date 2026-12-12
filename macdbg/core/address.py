@@ -2,7 +2,7 @@
 import re
 
 
-def resolve(debugger, expression):
+def resolve(debugger, expression, *, frame=None):
     text = str(expression).strip()
     if not text:
         raise ValueError("Enter an address, symbol, or register.")
@@ -15,10 +15,17 @@ def resolve(debugger, expression):
         address = int(text, 0)
         candidates = [(address, text)]
     except ValueError:
-        frame = debugger.frame()
-        reg = frame.FindRegister(text.lstrip("$")) if frame else None
-        if reg and reg.IsValid():
-            candidates = [(reg.GetValueAsUnsigned(), text)]
+        if frame is None:
+            frame = debugger.frame()
+        token = text.lstrip("$").lower()
+        if frame and re.fullmatch(r"(?:[wx](?:[12]?\d|30|zr)|w?sp|fp|lr|pc)", token):
+            from .registers import read_unsigned
+            value = read_unsigned(frame, token)
+            if value is None:
+                raise ValueError(f"{token} is unavailable in this frame.")
+            candidates = [(value, text)]
+        elif frame and frame.FindRegister(token).IsValid():
+            raise ValueError("Use an integer address register.")
         else:
             target = debugger.target
             if not target or not target.IsValid():

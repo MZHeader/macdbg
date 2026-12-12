@@ -24,6 +24,10 @@
   const sessionToken = suppliedToken || sessionStorage.getItem('macdbg-token') || '';
 
   async function cmd(name, args) {
+    if (name==='follow_disasm' && !Number.isSafeInteger(Number(args?.addr))) {
+      workspace.toast('This value cannot be displayed as an exact disassembly address.');
+      return {ok:false};
+    }
     if (['follow_disasm','snap_pc','search'].includes(name)) {
       workspace.showView('cpu','jump');
       if (name==='snap_pc') {
@@ -199,12 +203,11 @@
       const pcmk = r.pc ? '<span class="mk mk-pc">▶</span>' : '<span class="mk"> </span>';
       const bpmk = `<button class="mk bp-gutter ${r.bp ? (r.bp_on ? 'mk-bp-on' : 'mk-bp-off') : ''}" aria-label="Toggle breakpoint at ${hx(r.addr)}">${r.bp ? (r.bp_on ? '●' : '○') : '·'}</button>`;
       const ops = (r.ops || []).map(o => `<span class="${o[1]}${['op-hex','op-reg'].includes(o[1]) ? ' operand-link' : ''}">${esc(o[0])}</span>`).join('');
-      const opsRaw = (r.ops || []).map(o => o[0]).join('');
       let tail = '';
       if (r.comment) tail += ` <span class="d-comment">; ${esc(r.comment)}</span>`;
       if (r.hint) tail += ` <span class="d-hint">${esc(r.hint)}</span>`;
       if (r.note) tail += ` <span class="d-note">← ${esc(r.note)}</span>`;
-      html += `<div class="drow${styles[index]}${r.pc ? ' is-pc' : ''}${r.addr === selDisasm ? ' sel' : ''}" data-addr="${r.addr}" data-ops="${esc(opsRaw)}">`
+      html += `<div class="drow${styles[index]}${r.pc ? ' is-pc' : ''}${r.addr === selDisasm ? ' sel' : ''}" data-addr="${r.addr}">`
         + `<span class="gutter">${gut}</span>${pcmk}${bpmk}`
         + `<span class="d-addr">${hx(r.addr)}</span>`
         + `<span class="d-bytes">${esc(pad(r.bytes, 11))}</span>`
@@ -230,8 +233,11 @@
   function renderRegs(st) {
     const row = r => {
       const annot = r.annot ? ` <span class="r-annot">${esc(r.annot)}</span>` : '';
-      return `<div class="rrow${r.changed ? ' changed' : ''}" title="${esc(r.name + ' ' + r.value + ' ' + (r.annot || ''))}" data-reg="${esc(r.name)}" data-val="${esc(r.value)}" data-annot="${esc(r.annot || '')}">`
-        + `<span class="r-name">${esc(r.name)}</span><span class="r-val">${esc(r.value)}</span>${annot}</div>`;
+      const value = r.value || 'unavailable';
+      const vector = value.startsWith('{');
+      const title = [r.name, value, vector ? '· bytes in LLDB order' : r.annot].filter(Boolean).join(' ');
+      return `<div class="rrow${r.changed ? ' changed' : ''}${vector ? ' vector' : ''}" title="${esc(title)}" data-reg="${esc(r.name)}" data-val="${esc(r.value)}">`
+        + `<span class="r-name">${esc(r.name)}</span><span class="r-val">${esc(value)}</span>${annot}</div>`;
     };
     const registers = st.registers || [];
     $('#pinned-regs').innerHTML = pinnedRegisters.flatMap(name => registers.filter(r => r.name === name)).map(row).join('');
@@ -242,6 +248,7 @@
     for (const group of groups) {
       const section=el('details','register-group');
       const heading=traceText('summary','',group.label);
+      if(group.label==='Arguments') heading.title='Current x0–x7 values. A function can reuse these registers after entry.';
       const count=group.rows.filter(r=>r.changed).length;
       if(count)heading.appendChild(traceText('small','reg-delta',count+' changed'));
       section.open=registerExpanded.get(group.label) ?? ['Execution','Arguments','General purpose'].includes(group.label);
@@ -268,9 +275,8 @@
       if (FLAGS[n]) { reg = r; layout = FLAGS[n]; break; }
     }
     if (!reg) { el.innerHTML = ''; return; }
-    let val;
-    try { val = parseInt(reg.value, 16); } catch (e) { val = 0; }
-    if (isNaN(val)) val = 0;
+    if (!reg.value || !Number.isInteger(Number(reg.value))) { el.textContent = reg.name + ' unavailable'; return; }
+    const val = Number(reg.value);
     el.innerHTML = `<span class="dim mono">${esc(reg.name)}</span>` + layout.map(([name, bit]) => {
       const set = (val >> bit) & 1;
       return `<span class="flagbit${set ? ' set' : ''}" data-reg="${esc(reg.name)}" data-bit="${bit}" title="bit ${bit} — click to flip">${name} ${set}</span>`;
@@ -609,7 +615,7 @@
     if (act === 'defenses') return openDefenses();
     // breakpoint / origin actions honour the selected disasm line, else the PC
     if (act === 'toggle_bp') return cmd('toggle_bp', selDisasm != null ? { addr: selDisasm } : {});
-    if (act === 'set_pc') { if (selDisasm != null) cmd('set_pc', { addr: selDisasm }); return; }
+    if (act === 'set_pc') { if (selDisasm != null) cmd('set_pc', { ...workspace.editContext(), addr: selDisasm }); return; }
     if (act === 'run_to') { if (selDisasm != null) cmd('run_to', { addr: selDisasm }); return; }
     return cmd(act);
   }
@@ -617,11 +623,6 @@
     selDisasm = addr;
     $$('#disasm .drow').forEach(r => r.classList.toggle('sel', +r.dataset.addr === addr));
     if (addr!=null) workspace.selected(addr);
-  }
-  function opAddr(rowEl, fallback) {
-    const ops = rowEl.dataset.ops || '';
-    const m = ops.match(/0x[0-9a-fA-F]+/);
-    return m ? m[0] : fallback;
   }
   function focusGoto() { $('#goto').focus(); $('#goto').select(); }
   async function navigate(input, pane) {
@@ -716,8 +717,10 @@
     if (preset) { $('#launch-args').value=preset.args_text||''; $('#launch-stop').value=preset.stop_at||'loader'; $('#launch-profile').value=preset.profile||'manual'; }
   }
   async function findInMemory() {
-    const v = await promptDialog({ title: 'Find in Memory', placeholder: 'UTF-8 text, 0x… hex, or "all:" to scan libraries', hint: 'Submit an empty search to cycle to the next hit.' });
-    if (v !== null) cmd('search', { text: v });
+    const {run_id,stop_id}=lastState;
+    const v = await promptDialog({title:'Find in Memory', placeholder:'UTF-8 text, 0x4142 or 41 42',
+      hint:'Prefix with text: for literal text or all: to include libraries. Leave empty to find the next hit.'});
+    if (v !== null) cmd('search', {text:v, run_id, stop_id});
   }
 
   // ===========================================================================
@@ -763,7 +766,8 @@
     // flag flips (delegated)
     $('#flags').addEventListener('click', e => {
       const f = e.target.closest('.flagbit');
-      if (f) cmd('flip_flag', { reg: f.dataset.reg, bit: +f.dataset.bit });
+      if (f && lastState?.process_state==='stopped')
+        cmd('flip_flag', { ...workspace.editContext(), reg: f.dataset.reg, bit: +f.dataset.bit });
     });
 
     wireConsole();
@@ -882,16 +886,20 @@
 
     on('#disasm', e => {
       const row = e.target.closest('.drow'); if (!row) return [];
-      const addr = +row.dataset.addr, oa = opAddr(row, addr);
+      const addr = +row.dataset.addr;
+      const context = workspace.editContext();
+      const oa = window.MacdbgWorkspaceModel.operandAddress(lastState, addr);
       selectDisasm(addr);
       return [
-        { label: 'Follow operand in Disassembly', fn: () => cmd('follow_disasm', { addr: oa }) },
+        ...(oa == null ? [] : [
+          { label: 'Follow operand in Disassembly', fn: () => cmd('follow_disasm', { addr: oa }) },
+          { label: 'Follow operand in Memory', fn: () => followMem(oa) }
+        ]),
         { label: 'Find references to selection', action:'references', fn: () => workspace.references(addr) },
         { label: 'Graph this function', action:'graph', fn: () => workspace.showView('graph') },
-        { label: 'Follow operand in Memory', fn: () => followMem(oa) },
         { sep: 1 },
         { label: 'Toggle breakpoint here', action: 'toggle_bp', fn: () => cmd('toggle_bp', { addr: addr }) },
-        { label: 'Set PC to here (jump execution)', fn: () => cmd('set_pc', { addr: addr }) },
+        { label: 'Set PC to here (jump execution)', fn: () => cmd('set_pc', { ...context, addr }) },
         { label: 'Run to cursor', action: 'run_to', fn: () => cmd('run_to', { addr: addr }) },
         { sep: 1 },
         { label: 'Bookmark…', fn: () => workspace.investigation.edit('bookmark',addr) },
@@ -914,8 +922,12 @@
 
     const registerMenu = e => {
       const row = e.target.closest('.rrow'); if (!row) return [];
-      const name = row.dataset.reg, val = row.dataset.val, annot = row.dataset.annot || '';
-      const items = [
+      const name = row.dataset.reg, val = row.dataset.val;
+      if (!val) return [];
+      const reg = lastState.registers.find(r=>r.name===name);
+      const address = /^(?:[xw]\d+|pc|sp|lr|fp)$/.test(name);
+      const items = [];
+      if (address) items.push(
         { label: 'Follow value in Disassembly', fn: () => cmd('follow_disasm', { addr: val }) },
         { label: 'Follow value in Memory', fn: () => followMem(val) },
         { label: 'Breakpoint at value', fn: () => cmd('toggle_bp', { addr: val }) },
@@ -924,18 +936,14 @@
           pinnedRegisters = pinnedRegisters.includes(name) ? pinnedRegisters.filter(n => n !== name) : [...pinnedRegisters, name];
           workspace.pinChanged(pinnedRegisters);
           renderRegs(lastState);
-        } },
-        { label: 'Edit value…', fn: () => editReg(name, val) },
-        { label: 'Copy value', fn: () => copy(val) }
-      ];
-      if (annot) {
-        // The annotation is the dereferenced value (e.g. a C2 domain string);
-        // let it be copied — the quoted string on its own, and the full text.
-        const q = annot.match(/"([^"]*)"/);
-        if (q) items.push({ label: 'Copy dereferenced string', fn: () => copy(q[1]) });
-        items.push({ label: 'Copy annotation', fn: () => copy(annot) });
-      }
-      items.push(
+        } }
+      );
+      if (!lastState.frame_index && lastState.process_state==='stopped')
+        items.push({ label: 'Edit value…', fn: () => editReg(name, val) });
+      items.push({ label: 'Copy value', fn: () => copy(val) });
+      if (reg?.string != null) items.push({ label: 'Copy dereferenced string', fn: () => copy(reg.string) });
+      if (reg?.annot) items.push({ label: 'Copy annotation', fn: () => copy(reg.annot) });
+      if (address) items.push(
         { sep: 1 },
         { label: 'Follow value in Memory 2', fn: () => followDump(1, val) },
         { label: 'Follow value in Memory 3', fn: () => followDump(2, val) },
@@ -948,7 +956,7 @@
     const hexMenu = e => {
       const row = e.target.closest('.hrow'); if (!row || !row.dataset.addr) return [];
       const addr = Number(e.target.closest('[data-byte]')?.dataset.byte ?? row.dataset.addr);
-      const qw = parseQword(row.dataset.hex);
+      const qw = workspace.pointerAt(addr);
       const items = [
         { label: 'Follow in Disassembly', fn: () => cmd('follow_disasm', { addr: addr }) }
       ];
@@ -1028,13 +1036,6 @@
     document.addEventListener('scroll', closeCtx, true);
   }
 
-  function parseQword(hexStr) {
-    if (!hexStr) return null;
-    const t = hexStr.trim().split(/\s+/).slice(0, 8);
-    if (t.length < 8 || t.some(x => x.length !== 2)) return null;
-    return '0x' + t.reverse().join('');
-  }
-
   // context-menu action helpers (dialogs)
   async function editComment(addr) {
     const cur = commentAt(addr), run_id=lastState.run_id;
@@ -1047,9 +1048,11 @@
     return r ? (r.note || '') : '';
   }
   async function editReg(name, val) {
+    if (!val || lastState.frame_index) { workspace.toast('Select a readable register in frame 0.'); return; }
     const context = lastState;
-    const v = await promptDialog({ title: 'Set ' + name, value: val, placeholder: 'new value (0x… or decimal)' });
-    if (v !== null && v.trim()) workspace.editRegisterValue(name,v.trim(),context);
+    const title = 'Set ' + name + (val.startsWith('{') ? ' · 16 bytes in LLDB order' : '');
+    const v = await promptDialog({ title, value: val, placeholder: 'new value (0x… or decimal)' });
+    if (v !== null && v.trim() && v.trim()!==val) workspace.editRegisterValue(name,v.trim(),context);
   }
 
   // ===========================================================================

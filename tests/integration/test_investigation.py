@@ -79,6 +79,57 @@ class InvestigationTests(unittest.TestCase):
         result['console'] += self.command(s, 'continue', timeout=10)['console']
         self.assertIn('marker=0 explicit=1 cwd='+str(self.root), result['console'])
 
+    def test_page_boundary_preserves_the_full_readable_prefix_and_scan_gap(self):
+        s = self.session('investigation_fixture', ['boundary'])
+        ws = Workspace(s.dbg, s._hidden_bp_ids)
+        self.command(s, 'breakpoint_toggle', addr=ws.address('boundary_ready'))
+        self.assertEqual(self.command(s, 'continue', timeout=10)['event'], 'stop')
+        addr, next_page = ws.address('x0'), ws.address('x1')
+        marker = b'LAST12_BYTES\0'
+        for n in range(1, len(marker) + 1):
+            read = self.command(s, 'read_memory', addr=addr+len(marker)-n, size=64)
+            self.assertEqual(read['bytes_read'], n)
+            self.assertEqual(bytes.fromhex(read['hex']), marker[-n:])
+            self.assertFalse(read['complete'])
+        dump = ws.dump(addr, 64)
+        self.assertFalse(dump['complete'])
+        self.assertEqual(bytes(dump['bytes']), marker)
+        self.assertEqual(ws.code.preview(addr), '"LAST12_BYTES"')
+        self.assertFalse(s.dispatch('write_memory', dict(addr=addr, hex='41' * 14))['ok'])
+        self.assertEqual(s.dbg.read_memory(addr, len(marker)), marker)
+        size = next_page - addr + 14
+        result = self.command(s, 'memory_search', needle_hex=b'BYTES\0RESUMED'.hex(), addr=addr, size=size)
+        self.assertEqual(result['hits'], [])
+        self.assertEqual(result['bytes_scanned'], len(marker) + 14)
+        self.assertEqual(result['coverage']['requested_bytes'], size)
+        self.assertEqual(result['coverage']['reason'], 'partial')
+        self.assertEqual(self.command(s, 'continue', timeout=10)['exit']['code'], 0)
+
+    def test_unicode_image_strings_point_to_the_exact_stored_bytes(self):
+        s = self.session('investigation_fixture')
+        found = self.command(s, 'extract_strings')['strings']
+        for text, encoding, codec in [('Wide-東京 😀', 'utf16', 'utf-16-le'),
+                                     ('UTF-8 München ✓', 'utf8', 'utf-8')]:
+            row = next(item for item in found if item['text'] == text)
+            self.assertEqual(row['encoding'], encoding)
+            payload = (text+'\0').encode(codec)
+            self.assertEqual(s.dbg.read_memory(row['addr'], len(payload)), payload)
+            live = self.command(s, 'scan_live_strings', addr=row['addr'], size=len(payload),
+                                encoding=encoding, min_len=5)
+            self.assertIn(row, live['strings'])
+
+    def test_concurrent_identical_writes_are_distinct_observations(self):
+        s = self.session('investigation_fixture', ['parallel'])
+        base = Workspace(s.dbg, s._hidden_bp_ids).address('trace_values')
+        self.command(s, 'tracer_enable', hooks=['write'])
+        self.assertEqual(self.command(s, 'continue', timeout=20)['exit']['code'], 0)
+        writes = [r for r in self.command(s, 'trace_hits')['hits']
+                  if r.get('symbol') == 'write' and r['argument_registers']['x2'] == '0x1']
+        self.assertEqual(len({r['tid'] for r in writes}), 4)
+        self.assertTrue(all(r['stop_id'] > 0 for r in writes))
+        self.assertEqual(sorted(int(r['argument_registers']['x1'], 16) - base for r in writes),
+                         list(range(32)))
+
     def test_stale_bindings_and_patches(self):
         s = self.session()
         ws = Workspace(s.dbg, s._hidden_bp_ids)
@@ -186,6 +237,13 @@ class InvestigationTests(unittest.TestCase):
         view = e._run_sync(e._build_state)
         self.assertEqual(view['frame_index'],1)
         self.assertEqual(view['pc'],addr)
+        self.assertFalse(view['instruction_info']['live'])
+        instruction = e.command('workspace', {'action': 'instruction', 'address': hex(addr)})
+        self.assertFalse(instruction['result']['live'])
+        viewed_pc = next(row['value'] for row in view['registers'] if row['name'] == 'pc')
+        resolved = e.command('resolve_address', {'expression': '$pc'})
+        self.assertEqual(int(resolved['result'][0]['addr'], 16), int(viewed_pc, 16))
+        self.assertNotEqual(int(viewed_pc, 16), addr)
         other = next(row[0] for row in item['threads'] if row[0]!=tid)
         self.assertTrue(e.command('inspect_context',dict(args,tid=other,frame=0))['ok'])
         self.assertEqual(e._run_sync(e._build_state)['thread_id'],other)
@@ -194,3 +252,19 @@ class InvestigationTests(unittest.TestCase):
         e._run_sync(e._c_open_target,{'path':str(FIXTURE_DIR/'ui_fixture')})
         self.assertFalse(e._search_hits)
         self.assertFalse(e.command('inspect_context',args)['ok'])
+
+    def test_next_hit_rechecks_changed_memory_in_the_same_stop(self):
+        engine = Engine(str(FIXTURE_DIR/'ui_fixture'), [])
+        engine.start()
+        self.addCleanup(engine.shutdown)
+        base = engine._run_sync(engine.workspace.address, 'ui_buffer')
+        engine._run_sync(engine.workspace.edit_memory, base, b'ab ab ab')
+        engine._run_sync(engine._c_search, {'text':'ab','addr':base,'size':8})
+        self.assertEqual(engine._search_hits, [base, base+3, base+6])
+        engine._run_sync(engine.workspace.edit_memory, base+3, b'xx')
+        engine._run_sync(engine._c_search, {'text':''})
+        self.assertEqual(engine._mem_follow, base+6)
+        self.assertEqual(engine._search_hits, [base, base+6])
+        engine._run_sync(engine.workspace.edit_memory, base, b'xxxxxxxx')
+        engine._run_sync(engine._c_search, {'text':''})
+        self.assertFalse(engine._search_hits)

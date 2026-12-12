@@ -82,4 +82,5 @@ def disasm_json(rows) -> List[dict]:
 
 def regs_json(rows) -> List[dict]:
     return [{"name": r.name, "value": r.value, "changed": bool(r.changed),
-             "annot": r.annotation or ""} for r in rows]
+             "annot": r.annotation or "",
+             **({"string": r.string} if r.string is not None else {})} for r in rows]

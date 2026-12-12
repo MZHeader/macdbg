@@ -2,11 +2,56 @@
 const assert = require('node:assert/strict');
 const model = require('../GUI/web/workspace-model.js');
 
+const interrupted={outcome:'interrupted',thread:41,registers:{x0:'0x1'}};
+assert.deepEqual(model.historyRegisters(interrupted),[{name:'x0',before:'0x1',after:null,changed:false}]);
+assert.equal(model.historyRegisters({...interrupted,after_thread:42})[0].after,null);
+assert.equal(model.historyRegisters({...interrupted,after_thread:41,changes:{}})[0].after,'0x1');
+const measured={...interrupted,outcome:'stepped',after_thread:41,changes:{
+  x0:{before:'0x1',after:'0x0'}, x1:{before:null,after:'0x33'}
+}};
+assert.deepEqual(model.historyRegisters(measured),[
+  {name:'x0',before:'0x1',after:'0x0',changed:true},
+  {name:'x1',before:null,after:'0x33',changed:false}
+]);
+assert.equal(model.historyRegisters({...measured,changes:{x0:{before:'0x1',after:null}}})[0].after,null);
+
 assert.deepEqual(model.parseHex('0x414243'), [65,66,67]);
 assert.deepEqual(model.parseHex('41 42 43'), [65,66,67]);
 assert.throws(()=>model.parseHex('123'));
 assert.throws(()=>model.parseHex('zz'));
 assert.equal(model.typed(Array(8).fill(255),'u64')[0].value,'18446744073709551615');
+const memory = {addr:0x1000,bytes:Array.from({length:24},(_,i)=>i)};
+assert.equal(model.pointerAt(memory,0x1000),'0x0706050403020100');
+assert.equal(model.pointerAt(memory,0x1008),'0x0f0e0d0c0b0a0908');
+assert.equal(model.pointerAt(memory,0x100f),'0x161514131211100f');
+assert.equal(model.pointerAt(memory,0x1011),null);
+assert.equal(model.pointerAt(memory,0xfff),null);
+assert.equal(model.pointerAt(null,0x1000),null);
+const delayed = {addr:0x1000,request:3,data:memory,history:[0x1000],index:0,scroll:250};
+assert.equal(model.matchesDump(delayed,3,memory),true);
+model.historyPush(delayed,0x1100);
+assert.equal(delayed.data,null);
+assert.equal(delayed.scroll,0);
+assert.equal(model.matchesDump(delayed,3,memory),false);
+assert.equal(model.matchesDump(delayed,4,memory),false);
+assert.equal(model.matchesDump(delayed,4,{addr:0x1100}),true);
+assert.equal(model.selectionFocus({addr:0x10,size:4},0x13),0x10);
+assert.equal(model.selectionFocus({addr:0x10,size:4},0x10),0x13);
+const liveLoad = {
+  process_state:'stopped',frame_index:0,pc:8,
+  disasm:[{addr:8,ops:[['x0','op-reg'],['#0x10','op-imm']]},
+          {addr:12,ops:[['#0x3','op-imm'],['0x1234','op-hex']]}],
+  instruction_info:{addr:8,live:true,links:[{addr:0x10008,pane:'memory'}]},
+  registers:[{name:'x0',value:'0xfedcba9876543211'},{name:'fp',value:'0x1122334455'}]
+};
+assert.equal(model.operandAddress(liveLoad,8),0x10008);
+assert.equal(model.operandAddress(liveLoad,8,'w0'),'0x76543211');
+assert.equal(model.operandAddress(liveLoad,8,'x0'),'0xfedcba9876543211');
+assert.equal(model.operandAddress(liveLoad,8,'w29'),'0x22334455');
+assert.equal(model.operandAddress(liveLoad,12),'0x1234');
+assert.equal(model.operandAddress(liveLoad,12,'x0'),null);
+assert.equal(model.operandAddress({...liveLoad,frame_index:1},8),null);
+assert.equal(model.operandAddress({...liveLoad,process_state:'running'},8,'w0'),null);
 assert.equal(model.typed([0,0,128,63],'f32')[0].value,'1');
 assert.equal(model.typed([65,0],'utf16')[0].value,'A');
 assert.deepEqual(model.encodeUtf16('🙂'),[0x3d,0xd8,0x42,0xde]);

@@ -10,6 +10,7 @@ from functools import wraps
 import lldb
 
 from .arm64_operands import memory_access
+from .registers import read_unsigned
 
 SCHEMA = 'macdbg.instruction-trace.v1'
 MAX_BYTES = 128 * 1024 * 1024
@@ -80,7 +81,7 @@ class InstructionTrace:
         for item in ranges:
             address = int(str(item['address']), 0)
             length = int(item['size'])
-            if address < 0 or not 1 <= length <= 4096 or address + length >= 1 << 64:
+            if address < 0 or not 1 <= length <= 4096 or address + length > 1 << 64:
                 raise ValueError('Each range must contain 1–4096 bytes')
             checked.append((address, length))
         directory = self.dbg._dumps_dir()
@@ -160,16 +161,20 @@ class InstructionTrace:
         frame = self.dbg.frame()
         result = {}
         names = ['x' + str(i) for i in range(31)] + ['sp', 'pc', 'cpsr', 'fpsr', 'fpcr']
-        if self.vectors: names += ['v' + str(i) for i in range(32)]
         for name in names:
-            register = frame.FindRegister(name)
-            if not register.IsValid(): continue
-            if register.GetByteSize() <= 8:
-                result[name] = hex(register.GetValueAsUnsigned())
-            else:
+            value = read_unsigned(frame, name)
+            if value is not None:
+                result[name] = hex(value)
+        if self.vectors:
+            for i in range(32):
+                name = f'v{i}'
+                register = frame.FindRegister(name)
+                if not register.IsValid() or register.GetByteSize() != 16:
+                    continue
                 error = lldb.SBError()
-                data = register.GetData().ReadRawData(error, 0, register.GetByteSize())
-                if error.Success(): result[name] = '0x' + bytes(data)[::-1].hex()
+                data = register.GetData().ReadRawData(error, 0, 16)
+                if error.Success() and data and len(data) == 16:
+                    result[name] = '0x' + bytes(data)[::-1].hex()
         return result
 
     @synchronized
@@ -181,6 +186,9 @@ class InstructionTrace:
         p = self._stopped()
         if self.pending: self.gap('Previous step did not produce a verifiable completion')
         frame = self.dbg.frame()
+        if not frame or frame.GetFrameID() != 0:
+            self.gap('No live frame available for this step')
+            return
         address = frame.GetPC()
         instructions = self.dbg.target.ReadInstructions(lldb.SBAddress(address, self.dbg.target), 1)
         if not instructions.GetSize():
@@ -195,8 +203,8 @@ class InstructionTrace:
             self.event('MODULES', 'Loaded module set changed', {'modules': modules})
             self._module_ids = {m['uuid'] for m in modules}
         memory = []
-        access = memory_access(instruction.GetMnemonic(self.dbg.target), instruction.GetOperands(self.dbg.target), registers)
-        if access: memory.append(access)
+        operand = memory_access(instruction.GetMnemonic(self.dbg.target), instruction.GetOperands(self.dbg.target), registers)
+        if operand: memory.append(operand)
         memory += [{'address': hex(a), 'size': s, 'access': 'snapshot', 'source': 'configured range'} for a, s in self.ranges]
         for access in memory:
             data = self.dbg.read_memory(int(access['address'], 16), access['size'])
@@ -210,7 +218,7 @@ class InstructionTrace:
                'bytes': self.dbg.read_memory(address, 4).hex(), 'mnemonic': instruction.GetMnemonic(self.dbg.target),
                'operands': instruction.GetOperands(self.dbg.target), 'comment': instruction.GetComment(self.dbg.target),
                'symbol': symbol, 'module': str(module.GetFileSpec()) if module.IsValid() else '',
-               'memory_coverage': 'decoded operand' if access and memory and memory[0]['access'] != 'snapshot' else 'no supported memory operand decoded'}
+               'memory_coverage': 'decoded operand' if operand else 'no supported memory operand decoded'}
         from .investigation import location
         try:
             row['location'] = location(self.dbg, address)
@@ -232,11 +240,17 @@ class InstructionTrace:
             row.update(outcome='interrupted', note='Target exited or terminated; instruction completion unverified')
             return self._append(row)
         frame = self.dbg.frame()
+        if not frame or frame.GetFrameID() != 0:
+            self.last = None
+            row.update(outcome='interrupted', note='No live frame at the following stop')
+            return self._append(row)
         thread = frame.GetThread()
-        exact = (p.GetStopID() == row['stop'] + 1 and thread.GetThreadID() == row['thread'] and
+        same_thread = thread.GetThreadID() == row['thread']
+        exact = (p.GetStopID() == row['stop'] + 1 and same_thread and
                  thread.GetStopReason() in (lldb.eStopReasonPlanComplete, lldb.eStopReasonTrace))
         row['outcome'] = 'stepped' if exact else 'interrupted'
-        row['next_pc'] = hex(frame.GetPC())
+        if same_thread:
+            row['next_pc'] = hex(frame.GetPC())
         if row['mnemonic'].startswith('b.') or row['mnemonic'] in ('cbz', 'cbnz', 'tbz', 'tbnz'):
             from .disasm import _branch_target
             destination = _branch_target(row['operands'])
@@ -244,11 +258,13 @@ class InstructionTrace:
                              'taken': frame.GetPC() == destination if exact and destination is not None else None,
                              'source': 'observed next PC' if exact else 'unverified'}
         row['stop_reason'] = thread.GetStopDescription(256) or ''
-        after = self.registers()
         row['after_thread'] = thread.GetThreadID()
-        row['changes'] = ({key: {'before': row['registers'].get(key), 'after': value}
-                           for key, value in after.items() if row['registers'].get(key) != value}
-                          if thread.GetThreadID() == row['thread'] else {})
+        row['changes'] = {}
+        if same_thread:
+            before, after = row['registers'], self.registers()
+            for key in dict.fromkeys((*before, *after)):
+                if before.get(key) != after.get(key):
+                    row['changes'][key] = {'before': before.get(key), 'after': after.get(key)}
         for access in row['memory']:
             data = self.dbg.read_memory(int(access['address'], 16), access['size'])
             access['after'], access['complete_after'] = data.hex(), len(data) == access['size']
@@ -297,27 +313,40 @@ class InstructionTrace:
     @synchronized
     def query(self, offset=0, limit=100, text='', address=None, access=None, before=None):
         offset, limit = int(offset), int(limit)
-        if offset < 0 or not 1 <= limit <= 500 or len(text) > 1024:
+        if offset < 0 or not 1 <= limit <= 500 or not isinstance(text, str) or len(text) > 1024:
             raise ValueError('Invalid trace page')
         address = int(str(address), 0) if address not in (None, '') else None
+        if address is not None and not 0 <= address < 1 << 64:
+            raise ValueError('Enter a 64-bit memory address')
+        text = text.casefold()
         if access not in (None, '', 'read', 'write', 'snapshot'): raise ValueError('Unknown memory access filter')
         reverse = before is not None
         start = min(int(before) - 1, len(self.offsets)) if reverse else offset + 1
         indices = range(start, max(0, start - 5000), -1) if reverse else range(start, min(len(self.offsets), offset + 5000) + 1)
         rows, scanned, next_offset = [], 0, offset
-        for index in indices:
-            if not 1 <= index <= len(self.offsets): break
-            row = self.read(index)
-            scanned += 1; next_offset = index
-            if text and text.casefold() not in json.dumps(row).casefold(): continue
-            if address is not None:
-                matches = [m for m in row.get('memory', []) if int(m['address'], 16) <= address < int(m['address'], 16) + m['size']
-                           and (not access or m['access'] == access)]
-                if not matches and (access or row.get('pc') != hex(address)): continue
-                if access == 'write' and row.get('outcome') != 'stepped': continue
-            elif access and not any(m['access'] == access for m in row.get('memory', [])): continue
-            rows.append(row)
-            if len(rows) >= limit: break
+        if self.offsets and indices:
+            with open(self.path, 'rb') as stream:
+                stream.seek(self.offsets[start - 1])
+                for index in indices:
+                    if reverse:
+                        stream.seek(self.offsets[index - 1])
+                    row = json.loads(stream.readline(MAX_LINE))
+                    scanned += 1
+                    next_offset = index
+                    # Decoding a load or store is not proof that it completed.
+                    if access in ('read', 'write') and row.get('outcome') != 'stepped':
+                        continue
+                    if access or address is not None:
+                        matches = any((not access or m['access'] == access) and
+                                      (address is None or int(m['address'], 16) <= address < int(m['address'], 16) + m['size'])
+                                      for m in row.get('memory', []))
+                        if not matches and (access or row.get('pc') != hex(address)):
+                            continue
+                    if text and text not in json.dumps(row, ensure_ascii=False).casefold():
+                        continue
+                    rows.append(row)
+                    if len(rows) >= limit:
+                        break
         return {**self.status(), 'rows': rows, 'next': next_offset,
                 'complete': next_offset <= 1 if reverse else next_offset >= len(self.offsets), 'scanned': scanned}
 
@@ -381,11 +410,15 @@ class InstructionTrace:
         if not 1 <= count <= 100000 or not 0 < seconds <= 300:
             raise ValueError('Trace 1–100,000 steps for at most 300 seconds')
         until = int(str(until), 0) if until not in (None, '') else None
-        if until is not None and (not 0 <= until < 1 << 64 or until % 4): raise ValueError('Stop address must be instruction aligned')
-        if not self.enabled: self.start()
+        if until is not None and (not 0 < until < 1 << 64 or until % 4): raise ValueError('Stop address must be instruction aligned')
+        if self.run: raise ValueError('Automatic tracing is already active')
         if until == self.dbg.pc(): raise ValueError('Already at the requested stop address')
+        frame = self.dbg.frame()
+        if not frame or frame.GetFrameID() != 0:
+            raise ValueError('Select the live frame before tracing')
+        if not self.enabled: self.start()
         self.run = {'remaining': count, 'deadline': time.monotonic() + seconds, 'until': until,
-                    'thread': self.dbg.frame().GetThread().GetThreadID()}
+                    'thread': frame.GetThread().GetThreadID()}
 
     @synchronized
     def cancel_run(self, expected=None):

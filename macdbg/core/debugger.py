@@ -837,6 +837,18 @@ class Debugger:
             if result.Fail():
                 raise RuntimeError("resume failed: {}".format(result.GetCString()))
 
+    def _instruction_address_error(self, addr: int) -> Optional[str]:
+        if not self.process or self.process.GetState() != lldb.eStateStopped:
+            return "Pause the process first."
+        if type(addr) is not int or not 0 < addr < 1 << 64 or addr % 4:
+            return "Choose a 4-byte aligned ARM64 instruction address."
+        region = lldb.SBMemoryRegionInfo()
+        if (self.process.GetMemoryRegionInfo(addr, region).Fail()
+                or not region.IsMapped() or not region.IsExecutable()
+                or not region.GetRegionBase() <= addr <= region.GetRegionEnd() - 4):
+            return "Address is outside executable memory."
+        return None
+
     def run_to_address(self, addr: int) -> Tuple[bool, str]:
         """Set a one-shot breakpoint at `addr` and continue to it. Returns
         (started, message). Refuses unless the process is stopped and `addr`
@@ -844,14 +856,9 @@ class Debugger:
         (or while already running) can't silently turn into a run to exit."""
         if not self.target or not self.target.IsValid() or not self.process:
             return False, "no process"
-        if self.process.GetState() != lldb.eStateStopped:
-            return False, "process is running"
-        if not 0 < addr < 1 << 64 or addr % 4:
-            return False, "Choose a 4-byte aligned ARM64 instruction address."
-        region = lldb.SBMemoryRegionInfo()
-        if (self.process.GetMemoryRegionInfo(addr, region).Fail() or not region.IsExecutable()
-                or not region.GetRegionBase() <= addr < region.GetRegionEnd()):
-            return False, "Address is outside executable memory."
+        error = self._instruction_address_error(addr)
+        if error:
+            return False, error
         cur = self.pc()
         if cur is not None and addr == cur:
             return False, "already at {:#x}".format(addr)
@@ -1182,14 +1189,13 @@ class Debugger:
 
     def set_pc(self, addr: int) -> Tuple[bool, str]:
         """Set the ARM64 program counter without resuming execution."""
-        if not 0 <= addr < 1 << 64 or addr % 4:
-            return False, "Choose a 4-byte aligned ARM64 instruction address."
-        if not self.process or self.process.GetState() != lldb.eStateStopped:
-            return False, "process is not stopped"
+        error = self._instruction_address_error(addr)
+        if error:
+            return False, error
         frame = self.frame()
-        if frame is None:
-            return False, "no frame"
-        if not frame.SetPC(addr):
+        if frame is None or frame.GetFrameID() != 0:
+            return False, "Return to frame 0 to set the program counter."
+        if not frame.SetPC(addr) or self.pc() != addr:
             return False, "could not set pc to {:#x}".format(addr)
         return True, "pc set to {:#x}".format(addr)
 
@@ -1356,14 +1362,18 @@ class Debugger:
             return False, "Could not read all original bytes. Memory edit refused."
         err = lldb.SBError()
         n = self.process.WriteMemory(addr, data, err)
-        if not err.Success():
-            return False, err.GetCString() or "write failed"
-        if n != len(data):
-            return False, "partial write: {}/{} bytes".format(n, len(data))
         check = self.read_memory(addr, len(data))
-        if check[:len(data)] != data:
-            return False, "verify failed: wrote {} but read back {}".format(
-                data.hex(), check[:len(data)].hex())
+        if not err.Success() or n != len(data) or check != data:
+            message = (err.GetCString() or "write failed") if not err.Success() else (
+                f"partial write: {n}/{len(data)} bytes" if n != len(data)
+                else "Written memory did not match the requested bytes")
+            # A short write may have already modified part of the range.
+            # GUI edits, undo and the headless interface must all restore it.
+            if track and check != orig:
+                restored, reason = self.write_memory(addr, orig, track=False)
+                if not restored:
+                    message += ". Could not restore the original memory: " + reason
+            return False, message
         if track and self.state and orig and len(orig) >= len(data):
             self._record_patch(addr, orig[:len(data)], data)
         return True, "wrote {} byte(s) at {:#x}".format(n, addr)
@@ -1404,16 +1414,20 @@ class Debugger:
         return True, "wrote {} = {:#x}".format(name, value)
 
     def read_memory(self, addr: int, size: int) -> bytes:
-        if not self.process:
+        if not self.process or size <= 0 or addr < 0 or addr + size > 1 << 64:
             return b""
         err = lldb.SBError()
-        while size >= 1:
-            data = self.process.ReadMemory(addr, size, err)
-            if err.Success():
-                return data
-            if size == 1:
-                return b""
-            size //= 2
+        data = self.process.ReadMemory(addr, size, err)
+        # LLDB can return the complete readable prefix AND an error for the
+        # first unmapped byte. Retrying with half the size discards valid bytes.
+        if data or err.Success():
+            return data or b""
+        # Some process plugins reject the entire request across a boundary.
+        # Retry only the known readable span, never skip a hole.
+        region = lldb.SBMemoryRegionInfo()
+        if (self.process.GetMemoryRegionInfo(addr, region).Success() and region.IsReadable()
+                and region.GetRegionBase() <= addr < region.GetRegionEnd() < addr + size):
+            return self.process.ReadMemory(addr, region.GetRegionEnd() - addr, lldb.SBError()) or b""
         return b""
 
     def read_around(self, addr: int, before: int, total: int) -> Tuple[int, bytes]:
@@ -2659,9 +2673,10 @@ class Debugger:
         from .scanning import live_strings
         return live_strings(self, min_len, budget_bytes, cancelled, encoding, address, size)
 
-    def extract_strings(self, min_len: int = 5, limit: Optional[int] = None) -> List[Tuple[int, str]]:
-        """Extract null-terminated strings from the executable's string sections.
-        Returns (load_address, string)."""
+    def extract_strings(self, min_len: int = 5, limit: Optional[int] = None, *, with_encoding=False):
+        """Return (load address, text) pairs, optionally including the encoding."""
+        if min_len < 1:
+            raise ValueError('Minimum string length must be positive')
         if not self.target or not self.target.IsValid():
             return []
         exec_name = self.target.GetExecutable().GetFilename() or ""
@@ -2673,11 +2688,11 @@ class Debugger:
                 break
         if exec_mod is None:
             return []
-        out: List[Tuple[int, str]] = []
+        out = []
         for s in range(exec_mod.GetNumSections()):
             sec = exec_mod.GetSectionAtIndex(s)
             self._collect_strings_in(sec, min_len, out, limit)
-        return out
+        return out if with_encoding else [(addr, text) for addr, text, _ in out]
 
     def _collect_strings_in(self, sec, min_len: int, out, limit=None) -> None:
         if limit is not None and len(out) >= limit:
@@ -2687,7 +2702,7 @@ class Debugger:
                 self._collect_strings_in(sec.GetSubSectionAtIndex(i), min_len, out, limit)
             return
         name = sec.GetName() or ""
-        if name not in self._STRING_SECTIONS:
+        if name not in self._STRING_SECTIONS or not sec.GetByteSize():
             return
         load = sec.GetLoadAddress(self.target)
         if load == lldb.LLDB_INVALID_ADDRESS or load == 0:
@@ -2696,15 +2711,11 @@ class Debugger:
         data = sec.GetSectionData().ReadRawData(err, 0, sec.GetByteSize())
         if not err.Success() or not data:
             return
-        raw = bytes(data)
-        for match in re.finditer(rb'[^\0]+', raw):
-            if match.end() == len(raw) or match.end() - match.start() < min_len:
-                continue
-            span = match.group()
-            if span.isascii() and all(32 <= c < 127 or c in b"\t\n\r" for c in span):
-                out.append((load + match.start(), span.decode("ascii")))
-                if limit is not None and len(out) >= limit:
-                    return
+        from .scanning import image_strings
+        for row in image_strings(bytes(data), load, min_len, wide=name == '__ustring'):
+            out.append(row)
+            if limit is not None and len(out) >= limit:
+                return
 
     def handle_command(self, cmd: str) -> Tuple[bool, str, str]:
         try:

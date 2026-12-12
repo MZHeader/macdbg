@@ -1,9 +1,102 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional
 
 import lldb
+
+from .arm64_operands import register_value
+from .pointer_preview import Preview, preview_address
+
+
+def integer_bits(value: int, width: int) -> int:
+    """Accept either signed or unsigned input if it fits the register."""
+    if not -(1 << (width - 1)) <= value < 1 << width:
+        raise ValueError("Value does not fit register width")
+    return value & ((1 << width) - 1)
+
+
+def register_bytes(frame, name: str) -> bytes:
+    if name in ('w29', 'w30'):
+        return register_bytes(frame, 'x' + name[1:])[:4]
+    register = frame.FindRegister(name)
+    size = register.GetByteSize() if register.IsValid() else 0
+    if not 1 <= size <= 16:
+        raise ValueError('Unsupported register')
+    error = lldb.SBError()
+    data = register.GetData().ReadRawData(error, 0, size)
+    if error.Fail() or not data or len(data) != size:
+        raise ValueError('Cannot read the full register')
+    return bytes(data)
+
+
+def edit_bytes(debugger, name: str, data: bytes):
+    """Apply a user edit and verify the full physical register, including aliases."""
+    if not re.fullmatch(r'(?:[xwvsdqhb]\d+|pc|sp|fp|lr|cpsr|fpsr|fpcr)', name):
+        raise ValueError('Unknown register')
+    frame = debugger.frame()
+    if not frame or frame.GetFrameID() != 0:
+        raise ValueError('Return to frame 0 to edit live registers')
+    if len(data) != len(register_bytes(frame, name)):
+        raise ValueError('Incorrect register size')
+    parent = name
+    if re.fullmatch(r'w\d+', name):
+        parent = 'x' + name[1:]
+        data += b'\0' * 4  # A W write clears the upper half of its X register.
+    elif re.fullmatch(r'[sdqhb]\d+', name):
+        parent = 'v' + name[1:]
+    before = register_bytes(frame, parent)
+    after = data + before[len(data):]
+
+    def install(raw):
+        if parent == 'pc':
+            ok, error = debugger.set_pc(int.from_bytes(raw, 'little'))
+        else:
+            literal = ('"{'+' '.join(f'0x{b:02x}' for b in raw)+'}"' if len(raw) > 8
+                       else hex(int.from_bytes(raw, 'little')))
+            result = lldb.SBCommandReturnObject()
+            debugger.ci.HandleCommand(f'register write {parent} {literal}', result, False)
+            ok, error = result.Succeeded(), result.GetError()
+        if not ok:
+            raise ValueError(error or 'Register write refused')
+        if register_bytes(debugger.frame(), parent) != raw:
+            raise ValueError(f'LLDB did not retain the requested {parent} value')
+
+    try:
+        install(after)
+    except Exception as error:
+        try:
+            if register_bytes(debugger.frame(), parent) != before:
+                install(before)
+        except Exception as rollback:
+            raise RuntimeError(f'{error}. Could not verify restoration of {parent}: {rollback}') from error
+        raise
+    return parent, before, after
+
+
+def read_unsigned(frame, name: str) -> Optional[int]:
+    """Read an integer register without treating an LLDB error as zero."""
+    def read(key):
+        register = frame.FindRegister(key)
+        if not register.IsValid():
+            return None
+        error = lldb.SBError()
+        value = register.GetValueAsUnsigned(error)
+        return value if error.Success() else None
+
+    return register_value(read, name)
+
+
+def _display_value(reg, name: str) -> str:
+    # LLDB represents NEON vectors as aggregates. GetValue() alone is empty.
+    # Keep the byte order used by LLDB's register read and the edit dialog.
+    if re.fullmatch(r'[vq]\d+', name) and reg.GetByteSize() == 16:
+        error = lldb.SBError()
+        data = reg.GetData().ReadRawData(error, 0, 16)
+        if error.Success() and data and len(data) == 16:
+            return '{' + bytes(data).hex(' ') + '}'
+    return reg.GetValue() or ''
 
 
 @dataclass
@@ -12,12 +105,8 @@ class RegRow:
     value: str
     changed: bool
     annotation: str = ""
+    string: Optional[str] = None
 
-
-_SKIP_DEREF = {
-    "cpsr", "rflags", "eflags", "fpsr", "fpcr", "mxcsr", "fs", "gs",
-    "cs", "ds", "es", "ss",
-}
 
 _PRIORITY = (
     "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
@@ -28,99 +117,6 @@ _PRIORITY = (
     "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
     "rip", "rflags",
 )
-
-
-def _looks_like_addr(v: int) -> bool:
-    return v >= 0x10000
-
-
-def _printable_prefix(data: bytes) -> str:
-    run: list = []
-    terminated = False
-    for b in data:
-        if 32 <= b < 127:
-            run.append(b)
-        elif b == 0 and run:
-            terminated = True
-            break
-        else:
-            break
-    if len(run) < 5:
-        return ""
-    if not terminated and len(run) < 12:
-        return ""
-    return bytes(run).decode("ascii", errors="replace")
-
-
-def _symbolize(target: Optional[lldb.SBTarget], addr: int) -> str:
-    if target is None or not target.IsValid():
-        return ""
-    sb_addr = target.ResolveLoadAddress(addr)
-    if not sb_addr.IsValid():
-        return ""
-    sym = sb_addr.GetSymbol()
-    if not sym.IsValid():
-        return ""
-    name = sym.GetName()
-    if not name:
-        return ""
-    start = sym.GetStartAddress().GetLoadAddress(target)
-    offset = addr - start if start != lldb.LLDB_INVALID_ADDRESS else 0
-    module = sb_addr.GetModule()
-    modname = ""
-    if module.IsValid():
-        modname = module.GetFileSpec().GetFilename() or ""
-    prefix = "{}`".format(modname) if modname and modname != (target.GetExecutable().GetFilename() or "") else ""
-    if offset == 0:
-        return "{}{}".format(prefix, name)
-    if offset < 0 or offset > 0x100000:
-        return ""
-    return "{}{}+{:#x}".format(prefix, name, offset)
-
-
-def _in_module(target: Optional[lldb.SBTarget], addr: int) -> bool:
-    if target is None or not target.IsValid():
-        return False
-    sb_addr = target.ResolveLoadAddress(addr)
-    if not sb_addr.IsValid():
-        return False
-    return sb_addr.GetModule().IsValid()
-
-
-def _annotate_value(
-    val_str: str,
-    target: Optional[lldb.SBTarget],
-    read_mem: Callable[[int, int], bytes],
-) -> str:
-    try:
-        v = int(val_str, 16) if val_str.startswith("0x") else int(val_str)
-    except ValueError:
-        return ""
-    if not _looks_like_addr(v):
-        return ""
-    sym = _symbolize(target, v)
-    if sym:
-        return sym
-    data = read_mem(v, 64)
-    if not data:
-        return ""
-    s = _printable_prefix(data)
-    if s:
-        return '"{}"'.format(s[:40])
-    if len(data) >= 8:
-        ptr = int.from_bytes(data[:8], "little")
-        if _looks_like_addr(ptr):
-            sym2 = _symbolize(target, ptr)
-            if sym2:
-                return "-> {}".format(sym2)
-            data2 = read_mem(ptr, 64)
-            s2 = _printable_prefix(data2)
-            if s2:
-                return '-> {:#x} "{}"'.format(ptr, s2[:40])
-    if _in_module(target, v):
-        peek = data[:8]
-        return "[{}]".format(" ".join("{:02x}".format(b) for b in peek))
-    return ""
 
 
 # Condition-flag layouts: bit position for each NZCV / status flag. arm64 packs
@@ -153,7 +149,7 @@ def collect(
     prev: Dict[str, str],
     read_mem: Optional[Callable[[int, int], bytes]] = None,
     target: Optional[lldb.SBTarget] = None,
-    annot_cache: Optional[Dict[str, str]] = None,
+    annot_cache: Optional[Dict[int, Preview]] = None,
 ) -> List[RegRow]:
     if frame is None or not frame.IsValid():
         return []
@@ -163,44 +159,37 @@ def collect(
             name = reg.GetName()
             if not name:
                 continue
-            val = reg.GetValue() or ""
+            val = _display_value(reg, name)
+            # Some Apple CPUs expose entire optional banks without a saved
+            # context. Do not fill the pane with their empty placeholders.
+            if not val and re.fullmatch(r'z\d+|p\d+|svcr|tpidr2|svl|za|zt0', name):
+                continue
             seen[name] = val
 
-    def annotate(name: str, val: str) -> str:
+    cache = {} if annot_cache is None else annot_cache
+
+    def annotate(name: str, val: str) -> Preview:
         layout = flag_layout_for(name)
         if layout is not None:
-            return _decode_flags(val, layout)
-        if read_mem is None or name in _SKIP_DEREF:
-            return ""
-        if annot_cache is not None:
-            key = "{}={}".format(name, val)
-            if key in annot_cache:
-                return annot_cache[key]
-            ann = _annotate_value(val, target, read_mem)
-            annot_cache[key] = ann
-            return ann
-        return _annotate_value(val, target, read_mem)
+            return Preview(_decode_flags(val, layout))
+        if not read_mem or not re.fullmatch(r'x\d+|fp|lr|sp|pc', name):
+            return Preview()
+        try:
+            address = int(val, 0)
+        except ValueError:
+            return Preview()
+        if address not in cache:
+            cache[address] = preview_address(address, target, read_mem)
+        return cache[address]
 
-    ordered: List[RegRow] = []
-    used = set()
-    for name in _PRIORITY:
+    rows = []
+    for name in dict.fromkeys((*_PRIORITY, *seen)):
         if name in seen:
-            v = seen[name]
-            ordered.append(RegRow(
-                name, v,
-                prev.get(name) != v if prev else False,
-                annotate(name, v),
-            ))
-            used.add(name)
-    for name, val in seen.items():
-        if name in used:
-            continue
-        ordered.append(RegRow(
-            name, val,
-            prev.get(name) != val if prev else False,
-            annotate(name, val),
-        ))
-    return ordered
+            value = seen[name]
+            hint = annotate(name, value)
+            rows.append(RegRow(name, value, name in prev and prev[name] != value,
+                               hint.text, hint.string))
+    return rows
 
 
 def snapshot(rows: List[RegRow]) -> Dict[str, str]:

@@ -40,6 +40,52 @@ class WorkspaceIntegrationTests(unittest.TestCase):
         self.assertEqual(stop['event'], 'stop', stop)
         self.assertEqual(dbg.pc(), dest)
 
+    def test_pc_edits_require_executable_memory_and_can_be_undone(self):
+        pc = self.session.dbg.pc()
+        data = self.ws.address('ui_buffer') & ~3
+        for address in (0, pc+1, data):
+            for cmd, args in (('set_pc', {'addr':address}),
+                              ('write_register', {'name':'pc', 'value':address})):
+                self.assertFalse(self.session.dispatch(cmd, args)['ok'])
+                self.assertEqual(self.session.dbg.pc(), pc)
+            with self.assertRaises(ValueError):
+                self.ws.command('edit_register', {'name':'pc', 'value':address})
+            self.assertEqual(self.session.dbg.pc(), pc)
+            self.assertFalse(self.ws.history()['can_undo'])
+        self.ws.command('edit_register', {'name':'pc', 'value':pc+4})
+        self.assertEqual(self.session.dbg.pc(), pc + 4)
+        self.ws.command('undo', {})
+        self.assertEqual(self.session.dbg.pc(), pc)
+
+    def test_agent_and_gui_writes_agree_on_the_entire_register(self):
+        for name, expected in (('w8', 5), ('w8', -1), ('w29', 7), ('w30', 9)):
+            parent = 'x' + name[1:]
+            original = self.ws.register_bytes(parent)
+            args = dict(name=name, value=expected)
+            # The host can canonicalize high address bits in fp and lr.
+            self.ws.command('edit_register', {'name':parent, 'value':'0x123455667788'})
+            self.ws.command('edit_register', args)
+            via_gui = self.ws.register_bytes(parent)
+            self.ws.command('undo', {})
+            result = self.session.dispatch('write_register', args)
+            self.assertTrue(result['ok'], result)
+            self.assertEqual(self.ws.register_bytes(parent), via_gui)
+            self.assertEqual(int.from_bytes(via_gui, 'little'), expected & 0xffffffff)
+            self.assertFalse(self.session.dispatch('write_register', dict(args, value=1<<32))['ok'])
+            self.assertEqual(self.ws.register_bytes(parent), via_gui)
+            self.ws.command('edit_register', {'name':parent, 'value':int.from_bytes(original, 'little')})
+
+    def test_unrepresentable_register_edit_never_leaves_a_partial_value(self):
+        for name in ('fp', 'lr'):
+            original = int.from_bytes(self.ws.register_bytes(name), 'little')
+            requested = 0x1122334455667788
+            result = self.session.dispatch('write_register', {'name': name, 'value': requested})
+            actual = int.from_bytes(self.ws.register_bytes(name), 'little')
+            # Either the host retained the whole value or the edit was rolled back.
+            self.assertEqual(actual, requested if result['ok'] else original, result)
+            if result['ok']:
+                self.ws.command('edit_register', {'name': name, 'value': original})
+
     def test_memory_ranges_and_partial_reads_are_explicit(self):
         address = self.ws.address('ui_buffer')
         read = self.session.dispatch('read_memory', {'addr': address, 'size': 8})
@@ -69,6 +115,36 @@ class WorkspaceIntegrationTests(unittest.TestCase):
             self.ws.command('edit_register', dict(context, name='x0', value='5'))
         with self.assertRaisesRegex(ValueError, 'changed'):
             self.ws.command('undo', context)
+
+    def test_same_stop_memory_change_invalidates_a_preview(self):
+        original = self.ws.dump(self.ws.address('ui_buffer'), 1)['bytes']
+        self.ws.command('edit_memory', {'address':'ui_buffer', 'hex':'41'})
+        with self.assertRaisesRegex(ValueError, 'changed'):
+            self.ws.command('edit_memory', {'address':'ui_buffer', 'hex':'42',
+                                            'expected':bytes(original).hex()})
+        self.assertEqual(self.session.dbg.read_memory(self.ws.address('ui_buffer'),1), b'A')
+        self.ws.command('undo', {})
+
+    def test_stale_edit_controls_do_not_modify_another_stop(self):
+        from GUI.server.engine import Engine
+        engine = Engine(str(FIXTURE_DIR / 'workflow_fixture'), ['io'])
+        engine.start()
+        self.addCleanup(engine.shutdown)
+        state = engine._run_sync(engine._build_state)
+        old = dict(run_id=state['run_id'], thread_id=state['thread_id'], stop_id=state['stop_id']-1)
+        for action, args in [('flip_flag', dict(reg='cpsr', bit=28)),
+                             ('set_pc', dict(addr=state['pc']+4)),
+                             ('write_reg', dict(name='x0', value=17))]:
+            result = engine.command(action, dict(old, **args))
+            self.assertFalse(result['ok'], result)
+            self.assertIn('changed', result['error'])
+        current = dict(old, stop_id=state['stop_id'])
+        self.assertFalse(engine.command('flip_flag', dict(current, reg='x0', bit=28))['ok'])
+        self.assertFalse(engine.command('set_pc', dict(current, addr=state['pc']+1))['ok'])
+        self.assertFalse(engine._run_sync(engine.workspace.history)['can_undo'])
+        self.assertTrue(engine.command('set_pc', dict(current, addr=state['pc']+4))['ok'])
+        self.assertTrue(engine.command('workspace', dict(current, action='undo'))['ok'])
+        self.assertEqual(engine._run_sync(engine.dbg.pc), state['pc'])
 
     def test_view_navigation_keeps_pc_and_rejects_stale_stops(self):
         from GUI.server.engine import Engine

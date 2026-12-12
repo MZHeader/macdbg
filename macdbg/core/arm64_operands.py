@@ -12,15 +12,17 @@ def integer(text):
 
 
 def register_value(registers, name):
-    name = {'fp': 'x29', 'lr': 'x30', 'wsp': 'sp'}.get(name, name)
     if name in ('xzr', 'wzr'):
         return 0
+    narrow = name.startswith('w')
+    name = {'fp': 'x29', 'lr': 'x30', 'wsp': 'sp'}.get(name, name)
     key = 'x' + name[1:] if re.fullmatch(r'w\d+', name) else name
-    value = registers.get(key)
+    # Live previews read only the operands they need. Traces use a snapshot.
+    value = registers(key) if callable(registers) else registers.get(key)
     if value is None:
         return None
     value = int(value, 16) if isinstance(value, str) else value
-    return value & (0xffffffff if name.startswith('w') else MASK)
+    return value & (0xffffffff if narrow else MASK)
 
 
 def memory_access(mnemonic, operands, registers):
@@ -36,9 +38,9 @@ def memory_access(mnemonic, operands, registers):
     if mnemonic not in names:
         return None
     first = operands.split(',')[0].strip()
-    if not re.fullmatch(r'(?:[xwqdsbh]\d+|[xw]zr)', first):
+    if not re.fullmatch(r'(?:[xwqdsbh]\d+|[xw]zr|fp|lr)', first):
         return None
-    width = {'x': 8, 'w': 4, 'q': 16, 'd': 8, 's': 4, 'b': 1, 'h': 2}[first[0]]
+    width = {'x': 8, 'w': 4, 'q': 16, 'd': 8, 's': 4, 'b': 1, 'h': 2, 'f': 8, 'l': 8}[first[0]]
     if mnemonic.endswith('b'): width = 1
     elif mnemonic.endswith('h'): width = 2
     elif mnemonic.endswith('sw'): width = 4
@@ -56,7 +58,7 @@ def memory_access(mnemonic, operands, registers):
         offset = 0
         if rest:
             immediate = re.fullmatch(r'#?(-?(?:0x[\da-fA-F]+|\d+))', rest)
-            index = re.fullmatch(r'([wx]\d+)(?:,\s*(lsl|uxtw|sxtw|sxtx)(?:\s*#?(\d+))?)?', rest)
+            index = re.fullmatch(r'([wx](?:\d+|zr)|fp|lr)(?:,\s*(lsl|uxtw|sxtw|sxtx)(?:\s*#?(\d+))?)?', rest)
             if immediate:
                 offset = integer(immediate[1])
             elif index:

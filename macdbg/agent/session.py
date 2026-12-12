@@ -10,6 +10,7 @@ decision point -- see `_pump`.
 
 import math
 import os
+import re
 import time
 from typing import Callable, Dict, List, Optional
 
@@ -25,7 +26,7 @@ from ..core.session_controller import breakpoint_ids
 from ..core.debugger import Debugger
 from ..core.disasm import disasm_around
 from ..core.events import process_output
-from ..core.registers import collect as collect_regs
+from ..core.registers import collect as collect_regs, edit_bytes, integer_bits, register_bytes
 from ..core.tracer import Tracer
 from ..core.trace_log import TraceLog
 from .client import _RESUME_COMMANDS  # noqa: F401 -- re-exported for server.py
@@ -177,6 +178,11 @@ class AgentSession:
         try:
             if getattr(self, '_awaiting_event', False) and cmd in _RESUME_COMMANDS and cmd != 'wait':
                 return {"ok": False, "error": "A resume is outstanding. Use wait or interrupt, then wait."}
+            if getattr(self, '_awaiting_event', False) and cmd in (
+                    'registers', 'backtrace', 'select_thread', 'threads', 'disasm',
+                    'read_memory', 'write_memory', 'write_register', 'set_pc',
+                    'memory_search', 'scan_live_strings'):
+                return {"ok": False, "error": "Use wait to receive the next stop before inspecting or editing live state."}
             if cmd == 'instruction_trace_run':
                 self.dbg.require_decision_resolved()
                 self.dbg.instruction_trace.begin_run(args.get('count', 1000), args.get('seconds', 30), args.get('until'))
@@ -380,28 +386,25 @@ class AgentSession:
                 self.dbg.record_event('EDIT', 'Debugger memory edit', address=hex(address),
                                       before=before.hex(), after=data.hex())
             return {"ok": ok, "message": msg}
-        if cmd == "write_register":
-            name = args["name"]
-            if not self._process_stopped() or not self.dbg.frame():
-                return {'ok': False, 'error':'Pause before editing registers'}
-            before = self.dbg.frame().FindRegister(name).GetValue()
-            ok, msg = self.dbg.write_register(name, _int_arg(args["value"]))
-            if ok:
-                self.dbg.record_event('EDIT', 'Debugger register edit', register=name, before=before,
-                                      after=self.dbg.frame().FindRegister(name).GetValue())
-            return {"ok": ok, "message": msg}
-        if cmd == "set_pc":
-            before = self.dbg.pc()
-            ok, msg = self.dbg.set_pc(_int_arg(args["addr"]))
-            if ok:
-                self.dbg.record_event('EDIT', 'Debugger register edit', register='pc',
-                                      before=hex(before), after=hex(self.dbg.pc()))
-            return {"ok": ok, "message": msg}
+        if cmd in ("write_register", "set_pc"):
+            name = 'pc' if cmd == 'set_pc' else str(args['name']).lower()
+            frame = self.dbg.frame() if self._process_stopped() else None
+            if not frame or frame.GetFrameID() != 0:
+                return {'ok': False, 'error':'Pause and select frame 0 before editing registers'}
+            if not re.fullmatch(r'[xw](?:[12]?\d|30)|fp|lr|sp|pc|cpsr|fpsr|fpcr', name):
+                raise ValueError('Choose an ARM64 integer register.')
+            size = len(register_bytes(frame, name))
+            number = integer_bits(_int_arg(args['addr' if cmd == 'set_pc' else 'value']), size * 8)
+            parent, before, after = edit_bytes(self.dbg, name, number.to_bytes(size, 'little'))
+            self.dbg.record_event('EDIT', 'Debugger register edit', register=parent,
+                                  before=hex(int.from_bytes(before, 'little')),
+                                  after=hex(int.from_bytes(after, 'little')))
+            return {'ok': True, 'message': f'wrote {name} = {number:#x}'}
         if cmd == "memory_search":
             return self.cmd_memory_search(args)
         if cmd == "extract_strings":
-            hits = self.dbg.extract_strings(min_len=_int_arg(args.get("min_len", 5)))
-            return {"ok": True, "strings": [{"addr": a, "text": s} for (a, s) in hits]}
+            hits = self.dbg.extract_strings(min_len=_int_arg(args.get("min_len", 5)), with_encoding=True)
+            return {"ok": True, "strings": [{"addr": a, "text": s, "encoding": enc} for a, s, enc in hits]}
         if cmd == "scan_live_strings":
             hits = self.dbg.scan_live_strings(
                 min_len=_int_arg(args.get("min_len", 8)),
@@ -411,7 +414,8 @@ class AgentSession:
                 size=_int_arg(args['size']) if 'size' in args else None,
             )
             return {"ok": True, "coverage": self.dbg.last_scan,
-                    "strings": [{"addr": a, "text": s} for (a, s) in hits]}
+                    "strings": [{"addr": a, "text": s, "encoding": hit['encoding']}
+                                for (a, s), hit in zip(hits, self.dbg.last_scan['hits'])]}
         if cmd == "defense_enable":
             return self._defense(args["name"], True)
         if cmd == "defense_disable":
@@ -613,6 +617,8 @@ class AgentSession:
         return bool(p and p.IsValid() and p.GetState() == lldb.eStateStopped)
 
     def cmd_registers(self) -> dict:
+        if self._awaiting_event or not self._process_stopped():
+            return {"ok": False, "error": "Pause and wait for a stop before reading registers."}
         frame = self.dbg.frame()
         if frame is None and self._process_stopped():
             # LLDB sometimes clears the "selected thread" after an interrupt --
@@ -633,7 +639,7 @@ class AgentSession:
         if frame is None:
             return {"ok": False, "error": "no stopped frame"}
         rows = collect_regs(frame, prev={}, read_mem=self.dbg.read_memory,
-                             target=self.dbg.target, annot_cache={})
+                             target=self.dbg.target)
         return {"ok": True, "registers": [
             {"name": r.name, "value": r.value, "annotation": r.annotation} for r in rows
         ]}

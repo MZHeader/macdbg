@@ -71,6 +71,8 @@ def chunks(dbg, budget, scope, address=None, size=None, cancelled=None):
     stats = dbg.last_scan = dict(pid=process.GetProcessID(), stop_id=process.GetStopID(), scope=scope,
                                  bytes_scanned=0, skipped_regions=0, read_errors=0, budget=budget,
                                  reason='complete', ranges=0, partial_reads=0, hits=[])
+    if address is not None:
+        stats['requested_bytes'] = size
     excluded = image_ranges(dbg.target, scope == 'live') if scope != 'all' else []
     regions = process.GetMemoryRegions()
     cursor = 0
@@ -135,7 +137,9 @@ def chunks(dbg, budget, scope, address=None, size=None, cancelled=None):
             stats['bytes_scanned'] += len(data)
             yield pos, bytes(data), base
             pos += len(data)
-    if stats['read_errors'] or stats['partial_reads']:
+    # GetMemoryRegions can omit unmapped holes entirely.
+    if (stats['read_errors'] or stats['partial_reads']
+            or (address is not None and stats['bytes_scanned'] != size)):
         stats['reason'] = 'partial'
 
 
@@ -165,6 +169,35 @@ def search(dbg, needle, max_hits, budget, scope, cancelled, address, size):
 _UTF8 = re.compile(rb'[\x20-\x7e\x80-\xff]+')
 _UTF16 = re.compile(r'[^\x00-\x1f\x7f-\x9f\ud800-\udfff]+')
 _ASTRAL = re.compile(r'[\U00010000-\U0010ffff]')
+_NONZERO = re.compile(rb'[^\0]')
+
+
+def image_strings(data, base, minimum, *, wide=False):
+    """Read terminated strings in the section's native encoding at byte offsets."""
+    codec = 'utf-16-le' if wide else 'utf-8'
+    terminator = 2 if wide else 1
+    offset = 0
+    while offset < len(data):
+        # Skip padding in bulk. A code unit may start with a zero byte.
+        first = _NONZERO.search(data, offset)
+        if not first:
+            break
+        offset = first.start() & ~1 if wide else first.start()
+        end = data.find(b'\0\0' if wide else b'\0', offset)
+        while wide and end >= 0 and end % 2:
+            end = data.find(b'\0\0', end + 1)
+        if end < 0:
+            break
+        start, offset = offset, end + terminator
+        if end - start < minimum * terminator:
+            continue
+        try:
+            text = data[start:end].decode(codec)
+        except UnicodeDecodeError:
+            continue
+        if len(text) >= minimum and all(c.isprintable() or c in '\t\n\r' for c in text):
+            encoding = 'utf16' if wide else 'ASCII' if text.isascii() else 'utf8'
+            yield base + start, text, encoding
 
 
 def strings(data, base, minimum=5, encoding='utf8', terminated=False):
@@ -203,6 +236,10 @@ def strings(data, base, minimum=5, encoding='utf8', terminated=False):
 
 
 def live_strings(dbg, minimum, budget, cancelled, encoding, address, size):
+    if minimum < 1:
+        raise ValueError('Minimum string length must be positive')
+    if encoding not in ('utf8', 'utf16', 'both'):
+        raise ValueError('Choose utf8, utf16 or both')
     found, previous, carry = [], None, b''
     scope = 'live' if address is None else 'all'
     for pos, data, base in chunks(dbg, budget, scope, address, size, cancelled):

@@ -216,6 +216,9 @@ class WorkflowTests(unittest.TestCase):
             status = agent.cmd("status")
             self.assertTrue(status["awaiting_event"])
             self.assertIsNone(status["pc"])
+            for command, args in [('registers', {}), ('write_register', {'name': 'x0', 'value': 3}),
+                                  ('backtrace', {}), ('disasm', {}), ('set_pc', {'addr': 0})]:
+                self.assertIn('wait', agent.cmd(command, args)['error'])
             self.assertIn("wait", agent.cmd("step_in")["error"])
             self.assertTrue(agent.cmd("interrupt")["ok"])
             stopped = agent.cmd("wait", {"timeout": 5})

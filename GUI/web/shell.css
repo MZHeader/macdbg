@@ -162,6 +162,8 @@
 .register-group summary::marker { color:var(--text-mute); }
 .register-group summary:hover { color:var(--aqua); }
 .register-group .rrow { padding:0 8px; line-height:1.5; }
+.register-group .rrow.vector { height:auto !important; }
+.rrow.vector .r-val { flex:1; min-width:0; white-space:pre-wrap; }
 .register-group[open] { padding-bottom:4px; }
 .register-group[open] summary { margin-bottom:3px; }
 .reg-delta { float:right; color:var(--changed); font-size:10px; }

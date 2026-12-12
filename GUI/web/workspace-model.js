@@ -72,7 +72,60 @@
       model.history = model.history.slice(0,model.index+1).concat(address).slice(-100);
       model.index = model.history.length-1;
     }
+    if (model.addr !== address) {
+      model.data = null;
+      model.scroll = 0;
+      model.request = (model.request || 0) + 1;
+    }
     model.addr = address;
+  }
+  function selectionFocus(selection, anchor) {
+    const end = selection.addr + selection.size - 1;
+    return anchor === end ? selection.addr : end;
+  }
+  function matchesDump(model, request, result) {
+    return model.request === request && result?.addr === model.addr;
+  }
+  function pointerAt(dump, address) {
+    if (!dump) return null;
+    const offset = address - dump.addr;
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset + 8 > dump.bytes.length) return null;
+    return '0x' + hex(dump.bytes.slice(offset, offset+8).reverse()).replaceAll(' ', '');
+  }
+  function historyRegisters(record) {
+    const before = record.registers || {}, changes = record.changes || {};
+    const observed = record.after_thread == null
+      ? record.outcome === 'stepped' : record.after_thread === record.thread;
+    const names = new Set([...Object.keys(before),...Object.keys(changes)]);
+    return Array.from(names, name => {
+      const change = changes[name];
+      const after = observed ? (change ? change.after : before[name]) : null;
+      return {name, before:before[name] ?? null, after:after ?? null,
+              changed:!!change && observed && before[name] != null && after != null};
+    });
+  }
+  function operandAddress(state, addr, selected) {
+    if (state?.process_state !== 'stopped') return null;
+    const row = state.disasm.find(r=>r.addr === addr);
+    if (!row) return null;
+    const live = state.frame_index === 0 && addr === state.pc;
+    if (!selected) {
+      // An immediate inside brackets is an offset, never a jump destination.
+      const direct = row.ops.filter(([,cls])=>cls==='op-hex').at(-1);
+      if (direct) return direct[0];
+      const info = state.instruction_info;
+      if (live && info?.live && info.addr === addr) {
+        return info.links.find(link => link.pane === 'memory' || link.label === 'Indirect target register')?.addr ?? null;
+      }
+      return null;
+    }
+    if (/^0x[0-9a-f]+$/i.test(selected)) return selected;
+    if (!live || !/^(?:[wx]\d+|fp|lr|sp)$/.test(selected)) return null;
+    const key = selected.replace(/^w/,'x');
+    const name = ({x29:'fp',x30:'lr'})[key] || key;
+    const value = state.registers.find(r=>r.name === name || r.name === key)?.value;
+    if (!value || !/^0x[0-9a-f]+$/i.test(value)) return null;
+    return selected.startsWith('w') ? '0x'+BigInt.asUintN(32,BigInt(value)).toString(16) : value;
   }
   function typed(bytes,format) {
     const data = Uint8Array.from(bytes), view = new DataView(data.buffer);
@@ -219,7 +272,7 @@
       return (alternate?' block-alt':'')+(padding?' padding-insn':'');
     });
   }
-  const api={stopSummary,navigationTrail,registerGroups,codeStyles,traceCalls,traceResult,matchesTraceResult,zoomShortcut,zoomLevel,bindings,ACTION_INFO,DEFAULT_KEYS,X64_KEYS,hex,parseHex,range,historyPush,typed,keyName,matches,encodeUtf16};
+  const api={stopSummary,navigationTrail,registerGroups,codeStyles,traceCalls,traceResult,matchesTraceResult,zoomShortcut,zoomLevel,bindings,ACTION_INFO,DEFAULT_KEYS,X64_KEYS,hex,parseHex,range,historyPush,historyRegisters,pointerAt,operandAddress,selectionFocus,matchesDump,typed,keyName,matches,encodeUtf16};
   if (typeof module!=='undefined' && module.exports) module.exports=api;
   else root.MacdbgWorkspaceModel=api;
 })(typeof window!=='undefined'?window:globalThis);

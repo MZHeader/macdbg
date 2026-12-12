@@ -94,7 +94,8 @@
         return {
           run:state?.run_id, center:state?.disasm_center ?? null, selected:u.selected(),
           dump:activeDump, memory:dumps[activeDump].addr, selection:selection && {...selection},
-          anchor, memoryScroll:$('#memory').scrollTop, stop:state?.stop_id
+          anchor, memoryScroll:$('#memory').scrollTop, stop:state?.stop_id,
+          thread:state?.thread_id, frame:state?.frame_index
         };
       }
       function restore(item) {
@@ -116,10 +117,10 @@
           loadReferences(false).then(()=>shell.restoreScroll(item));
         if(item.view!=='cpu' || item.run!==state.run_id)return;
         // Never interpret stale anonymous addresses or byte selections at a later stop.
-        if(item.stop!==state.stop_id) {
+        if(item.stop!==state.stop_id || item.thread!==state.thread_id || item.frame!==state.frame_index) {
           refreshDump();
           refreshStack();
-          toast('The stop changed. Showing the current CPU state.');
+          toast('The stop, thread or frame changed. Showing the current CPU state.');
           return;
         }
         const token=++serial;
@@ -204,7 +205,7 @@
       function selectDump(slot, viaTab=false) {
         if (!paused() || !Number.isInteger(slot) || slot<0 || slot>=dumps.length) return;
         if(viaTab && activeDump!==slot)shell.enter('cpu','tab');
-        dumps[activeDump].scroll=$('#memory').scrollTop;
+        if(dumps[activeDump].data)dumps[activeDump].scroll=$('#memory').scrollTop;
         activeDump=slot;
         $$('#mem-tabs .tab').forEach((t,i)=>t.classList.toggle('active',i===slot));
         selection=null;anchor=null;selectedOperand=null;
@@ -212,6 +213,7 @@
         const model=dumps[slot];
         if(model.addr==null) M.historyPush(model,state.pc);
         lastFollow=model.addr;
+        renderDump();
         u.cmd('follow_mem',{addr:lastFollow});
       }
       function followMemory(value,slot=activeDump) {
@@ -224,10 +226,14 @@
       async function refreshDump() {
         const index=activeDump, model=dumps[index];
         if(!paused() || model.addr==null || view!=='cpu')return;
-        const request=++model.request,pid=state.process_id;
+        const request=++model.request;
         const result=await call('dump',{address:hx(model.addr),size:512});
-        if(!result || request!==model.request || !paused() || state.process_id!==pid)return;
-        model.data=result;if(selection && (selection.addr<result.addr||selection.addr+selection.size>result.addr+result.bytes.length)){selection=null;anchor=null;}if(index===activeDump)renderDump();
+        if(request!==model.request || !paused())return;
+        model.data=M.matchesDump(model,request,result)?result:null;
+        if(index!==activeDump)return;
+        if(selection && (!model.data || selection.addr<result.addr ||
+            selection.addr+selection.size>result.addr+result.bytes.length))selection=anchor=null;
+        renderDump();
       }
       function changedByte(addr) {
         return ((state.edit_history||{}).edits||[]).some(e=>e.kind==='memory' && addr>=e.address && addr<e.address+e.after.length/2);
@@ -235,8 +241,14 @@
       function renderDump() {
         const model=dumps[activeDump],data=model.data;
         $('#dump-back').disabled=model.index<=0;$('#dump-forward').disabled=model.index>=model.history.length-1;
-        if(!data){$('#memory').innerHTML='<div class="empty-note">Follow an address to inspect this dump.</div>';return;}
-        $('#mem-addr').value=hx(model.addr);
+        if(document.activeElement!==$('#mem-addr'))$('#mem-addr').value=hx(model.addr);
+        $('#dump-edit').disabled=!paused() || !data?.bytes.length;
+        if(!data){
+          $('#memory').replaceChildren();
+          $('#mem-follow-info').textContent='';
+          $('#dump-selection').textContent='';
+          return;
+        }
         const format=$('#dump-format').value,width=+(state.memory?.width||16);
         let html='';
         if(format==='hex') {
@@ -283,20 +295,30 @@
           if(mode==='hex')output=M.parseHex(text);
           else if(mode==='utf16')output=M.encodeUtf16(text);
           else output=Array.from(new TextEncoder().encode(text));
-          await call('edit_memory',{...context,address:hx(range.addr),hex:M.hex(output)});
+          const start=range.addr-data.addr;
+          const expected=M.hex(data.bytes.slice(start,start+output.length));
+          await call('edit_memory',{...context,address:hx(range.addr),hex:M.hex(output),expected});
         } catch(e){toast(e.message);}
       }
       function inlineByte(cell,firstKey) {
         if(cell.querySelector('input') || !paused() || !dumps[activeDump].data)return;
         const context=editContext(state);
         const addr=+cell.dataset.byte, ascii=!!cell.dataset.asciiCell;
+        const data=dumps[activeDump].data;
+        const original=data.bytes[addr-data.addr];
+        if(original==null)return;
         const input=document.createElement('input');input.className='inline-byte';input.maxLength=ascii?1:2;
-        input.value=firstKey||cell.textContent;cell.textContent='';cell.appendChild(input);input.focus();if(!firstKey)input.select();
+        const placeholder=ascii && (original<32 || original>126);
+        input.value=firstKey||(placeholder?'':cell.textContent);
+        if(placeholder)input.placeholder='·';
+        cell.textContent='';cell.appendChild(input);input.focus();if(!firstKey)input.select();
         let done=false;
         const commit=async()=>{if(done)return;done=true;try{
+          if(!input.value){renderDump();return;}
           const bytes=ascii?Array.from(new TextEncoder().encode(input.value)):M.parseHex(input.value);
           if(bytes.length!==1)throw new Error('Inline editing accepts one byte. Use Edit selection for longer text.');
-          await call('edit_memory',{...context,address:hx(addr),hex:M.hex(bytes)});
+          if(bytes[0]===original){renderDump();return;}
+          if(!await call('edit_memory',{...context,address:hx(addr),hex:M.hex(bytes),expected:M.hex([original])}))renderDump();
         }catch(e){toast(e.message);renderDump();}};
         input.onkeydown=e=>{e.stopPropagation();if(e.key==='Enter'){e.preventDefault();commit();}if(e.key==='Escape'){done=true;renderDump();}};
         input.onblur=()=>{if(!done){done=true;renderDump();}};
@@ -306,8 +328,9 @@
         if(!paused() || !state.sp){$('#stack').replaceChildren();return;}
         const request=++stackRequest,sp=state.sp,pid=state.process_id;
         const result=await call('dump',{address:hx(sp),size:256});
-        if(!result || request!==stackRequest || state.process_id!==pid)return;
-        $('#stack').innerHTML=result.annotations.map(r=>`<div class="stack-row${r.offset===0?' at-sp':''}"><span class="dim">SP+${r.offset.toString(16)}</span><span class="c-addr">${hx(sp+r.offset)}</span><span data-follow="${esc(r.value)}" class="c-addr">${esc(r.value)}</span><span class="stack-symbol c-str" title="${esc(r.text)}">${esc(r.text)}</span></div>`).join('')||'<div class="empty-note">Stack unreadable.</div>';
+        if(request!==stackRequest || state.process_id!==pid || !paused())return;
+        if(!result || result.addr!==state.sp){$('#stack').replaceChildren();return;}
+        $('#stack').innerHTML=result.annotations.map(r=>`<div class="stack-row${r.offset===0?' at-sp':''}"><span class="dim">SP+${hx(r.offset)}</span><span class="c-addr">${hx(sp+r.offset)}</span><span data-follow="${esc(r.value)}" class="c-addr">${esc(r.value)}</span><span class="stack-symbol c-str" title="${esc(r.text)}">${esc(r.text)}</span></div>`).join('')||'<div class="empty-note">Stack unreadable.</div>';
         $$('#stack [data-follow]').forEach(node=>node.ondblclick=()=>{u.cmd('follow_disasm',{addr:node.dataset.follow});});
       }
       let expandedCall = null;
@@ -369,14 +392,11 @@
       function operand(node) {selectedOperand=node.textContent.trim();$$('#disasm .operand-link').forEach(n=>n.classList.toggle('selected',n===node));}
       function followOperand() {
         if(!paused())return;
-        let value=selectedOperand;
-        const row=(state.disasm||[]).find(r=>r.addr===address());
-        if(!value && row)value=(row.ops||[]).filter(o=>o[1]==='op-hex').map(o=>o[0]).pop();
-        if(value && /^0x[\da-f]+$/i.test(value)){u.cmd('follow_disasm',{addr:value});return;}
-        if(value && /^([wx]\d+|sp|lr|fp)$/.test(value)) {
-          if(address()!==state.pc){toast('Register-dependent operands can be followed at the current PC.');return;}
-          const r=state.registers.find(r=>r.name===value || (value[0]==='w' && r.name==='x'+value.slice(1)));
-          if(r){u.cmd('follow_disasm',{addr:r.value});return;}
+        const value=M.operandAddress(state,address(),selectedOperand);
+        if(value!=null) {
+          if(!selectedOperand && state.instruction_info?.links.some(l=>l.pane==='memory' && l.addr===value))followMemory(value);
+          else u.cmd('follow_disasm',{addr:value});
+          return;
         }
         toast('Select a branch address or a live register operand to follow.');
       }
@@ -613,7 +633,7 @@
           const rows=state.disasm||[],index=rows.findIndex(r=>r.addr===address()),next=rows[Math.max(0,Math.min(rows.length-1,index+(e.key==='ArrowDown'?1:-1)))];if(next){u.select(next.addr);$('#disasm .drow[data-addr="'+next.addr+'"]').scrollIntoView({block:'nearest'});}return true;
         }
         if(!editable && e.target.closest('#memory') && ['PageUp','PageDown'].includes(e.key)){followMemory(Math.max(0,(dumps[activeDump].addr||0)+(e.key==='PageDown'?512:-512)));return true;}
-        if(!editable && !e.altKey && e.target.closest('#memory') && selection && ['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key)){const delta={ArrowLeft:-1,ArrowRight:1,ArrowUp:-(state.memory?.width||16),ArrowDown:(state.memory?.width||16)}[e.key];chooseByte((e.shiftKey?selection.addr+selection.size-1:selection.addr)+delta,e.shiftKey);return true;}
+        if(!editable && !e.altKey && e.target.closest('#memory') && selection && ['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key)){const delta={ArrowLeft:-1,ArrowRight:1,ArrowUp:-(state.memory?.width||16),ArrowDown:(state.memory?.width||16)}[e.key];chooseByte((e.shiftKey?M.selectionFocus(selection,anchor):selection.addr)+delta,e.shiftKey);return true;}
         if(!editable && e.target.closest('#memory') && /^[\da-f]$/i.test(e.key) && !e.metaKey && !e.ctrlKey && selection && selection.size===1){const cell=$('#memory .byte-cell[data-byte="'+selection.addr+'"]');if(cell)inlineByte(cell,e.key);return true;}
         for(const [name,binding] of Object.entries(keys()))if(M.matches(e,binding)){
           if(editable && !/^F\d+$/.test(e.key) && !['actions','pause','console'].includes(name))return false;
@@ -648,15 +668,27 @@
         $('#graph-refresh').onclick=loadGraph;$('#graph-overview').onclick=()=>{overview=!overview;renderGraph();};$('#graph-zoom').oninput=()=>$('#graph-canvas').style.transform='scale('+$('#graph-zoom').value/100+')';
         $$('.workspace-split').forEach(split=>split.onmousedown=e=>{e.preventDefault();const box=$('#cpu-workspace').getBoundingClientRect(),top=split.dataset.drag==='top';let value;const move=event=>{value=Math.max(30,Math.min(80,100*(top?event.clientY-box.top:event.clientX-box.left)/(top?box.height:box.width)));document.documentElement.style.setProperty(top?'--cpu-top':'--cpu-left',value+'%');};const up=()=>{document.removeEventListener('mousemove',move);document.removeEventListener('mouseup',up);if(value!=null)saveSettings({[top?'top_percent':'left_percent']:value});};document.addEventListener('mousemove',move);document.addEventListener('mouseup',up);});
       }
-      function dumpHistory(direction){const m=dumps[activeDump],next=m.index+direction;if(next<0||next>=m.history.length)return;showView('cpu','jump');m.index=next;m.addr=m.history[next];lastFollow=m.addr;u.cmd('follow_mem',{addr:m.addr});}
+      function dumpHistory(direction){
+        const m=dumps[activeDump],next=m.index+direction;
+        if(!paused()||next<0||next>=m.history.length)return;
+        showView('cpu','jump');
+        m.index=next;
+        M.historyPush(m,m.history[next]);
+        selectDump(activeDump);
+      }
       function onState(next) {
         const changed=!state||state.run_id!==next.run_id;
-        const newStop=changed || next.stop_id!==state.stop_id || next.thread_id!==state.thread_id;
+        const newStop=changed || next.stop_id!==state.stop_id || next.thread_id!==state.thread_id || next.frame_index!==state.frame_index;
         state=next;
         if (newStop || !paused()) {
           selection=anchor=selectedOperand=null;
           dragging=false;
           for (const dump of dumps) { dump.data=null; dump.request++; }
+          ++stackRequest;
+          $('#stack').replaceChildren();
+          $('#memory').replaceChildren();
+          $('#mem-follow-info').textContent='';
+          $('#dump-selection').textContent='';
         }
         shell.update(next);
         renderSession(next);
@@ -702,15 +734,20 @@
           activeDump=restoringItem.dump;
           selection=restoringItem.selection;
           anchor=restoringItem.anchor;
-          dumps[activeDump].scroll=restoringItem.memoryScroll;
           lastFollow=restoringItem.memory;
           if(lastFollow!=null)M.historyPush(dumps[activeDump],lastFollow);
+          dumps[activeDump].scroll=restoringItem.memoryScroll;
           $$('#mem-tabs .tab').forEach((t,i)=>t.classList.toggle('active',i===activeDump));
           $('#dump-format').value=(settings.dump_formats||[])[activeDump]||'hex';
           u.select(restoringItem.selected);
           shell.restoreScroll(restoringItem);
         }
-        if(next.memory && next.memory.follow!==lastFollow){lastFollow=next.memory.follow;M.historyPush(dumps[activeDump],lastFollow);}
+        if(next.memory && next.memory.follow!==lastFollow){
+          lastFollow=next.memory.follow;
+          selection=anchor=null;
+          M.historyPush(dumps[activeDump],lastFollow);
+          renderDump();
+        }
         if(paused()) {
           ++infoRequest;
           if(changed && view==='symbols')loadSymbols(false);
@@ -722,13 +759,15 @@
           if(comparisonId && view==='cpu'){if((state.memory_analysis.snapshots||[]).some(s=>s.id===comparisonId))compare(comparisonId,false);else{comparisonId=null;$('#dump-comparison').classList.add('hidden');}}
         }
         updateSnapshots();
-        $('#dump-edit').disabled=!paused();
+        $('#dump-edit').disabled=!paused() || !dumps[activeDump].data?.bytes.length;
         renderBreakpoints();renderHistory();decorateTables();
         advanced.onState(next);
       }
       async function mount(){advanced.mount();wire();applySettings();const data=await call('preferences');if(data){shell.layout(data.appearance);settings=data.settings;recent=data.recent;launches=data.launches;if(!zoomTimer)applyZoom(settings.ui_zoom||100);applySettings();}showView(view,'restore');if(u.state())onState(u.state());}
       return {zoomBy,scale:()=>zoom/100,investigation,copySelection,mount,onState,showView,selectDump,followMemory,selected,operand,followOperand,handleKey,openActions,openSettings,openRecent,editBreakpoint,editWatchpoint,editSelection,compare,toast,decorateTables,recenter:u.recenter,
+        editContext:()=>editContext(state),
         editRegisterValue:(name,value,context)=>call('edit_register',{...editContext(context),name,value}),
+        pointerAt:addr=>paused() ? M.pointerAt(dumps[activeDump].data, addr) : null,
         references:openReferences,editMemoryAt:(addr,kind)=>{if(!selection||addr<selection.addr||addr>=selection.addr+selection.size)chooseByte(addr);return editSelection(kind==='ascii'?'ascii':'hex');},
         pinChanged:pins=>saveSettings({pinned_registers:pins}),
         saveLaunch:async item=>{const name=await u.promptDialog({title:'Save launch profile',value:item.path.split('/').pop()});if(name && await call('save_launch',{...item,name})){u.openLaunch(item.path,item);toast('Launch profile saved.');}},

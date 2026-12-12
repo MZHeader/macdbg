@@ -5,17 +5,44 @@ import lldb
 
 from GUI.server.workspace import Preferences
 from macdbg.core.code_navigation import blocks_for, CodeNavigation
+from macdbg.core.pointer_preview import preview_address
 from unittest import mock
 
 
 class WorkspaceUnitTests(unittest.TestCase):
+    def test_find_distinguishes_literal_text_from_hex(self):
+        from GUI.server.engine import Engine
+        for query, expected in [('a', b'a'), ('ab', b'ab'), ('TeXT:ab cd', b'ab cd'),
+                                ('text: a ', b' a '), ('41 42', b'AB'), ('0x4142', b'AB'),
+                                ('0x41 42', b'AB'), ('0xF', b'\x0f'), ('0xzz', None)]:
+            self.assertEqual(Engine._parse_needle(query), expected, query)
+
+    def test_partial_memory_write_restores_the_unchanged_range(self):
+        from macdbg.core.debugger import Debugger
+        dbg = Debugger.__new__(Debugger)
+        dbg.process = mock.Mock()
+        dbg.process.GetState.return_value = lldb.eStateStopped
+        memory = bytearray(b'ABCD')
+        dbg.process.ReadMemory.side_effect = lambda addr, size, error: bytes(memory[:size])
+        def write(addr, data, error):
+            count = 2 if data == b'WXYZ' else len(data)
+            memory[:count] = data[:count]
+            return count
+        dbg.process.WriteMemory.side_effect = write
+        ok, reason = dbg.write_memory(0x10000, b'WXYZ')
+        self.assertFalse(ok)
+        self.assertIn('partial write', reason)
+        self.assertEqual(memory, b'ABCD')
+        self.assertEqual(dbg.process.WriteMemory.call_count, 2)
+
     def test_call_context_keeps_raw_values_without_fabricating_arguments(self):
         debugger = mock.Mock()
         debugger.process.GetState.return_value = lldb.eStateStopped
         frame = debugger.frame.return_value
         frame.GetPC.return_value = 0x1000
+        frame.GetFrameID.return_value = 0
         frame.FindRegister.side_effect = lambda key: mock.Mock(
-            GetValueAsUnsigned=lambda: 0x1f070034 if key == 'x0' else 0)
+            GetValueAsUnsigned=lambda error: 0x1f070034 if key == 'x0' else 0)
         navigation = CodeNavigation(debugger)
         navigation.preview = mock.Mock(return_value='')
         row = dict(addr=0x1000, mn='bl', ops='0x2000', comment='dyld3::kdebug_trace_dyld_marker')
@@ -30,8 +57,68 @@ class WorkspaceUnitTests(unittest.TestCase):
         row['comment'] = 'open'
         known = navigation.info(0x1000)
         self.assertIn('O_RDONLY', ' '.join(known['lines']))
-        self.assertIn('flags (x1) = 0x0', known['lines'])
+        self.assertIn('flags (w1) = 0x0', known['lines'])
+        self.assertIn('Open flags: O_RDONLY', known['lines'])
         self.assertNotIn('call_registers', known)
+        row['comment'] = 'Reader::read(int)'
+        self.assertIn('call_registers', navigation.info(0x1000))
+        self.assertFalse(navigation.info(0x1000, allow_live=False)['live'])
+
+    def test_indirect_call_masks_int_arguments_and_does_not_follow_a_length(self):
+        debugger = mock.Mock()
+        debugger.process.GetState.return_value = lldb.eStateStopped
+        frame = debugger.frame.return_value
+        frame.GetPC.return_value = 0x1000
+        frame.GetFrameID.return_value = 0
+        values = dict(x16=0x14000, x0=0x12345678ffffffff, x1=0x20000, x2=0x30000)
+        frame.FindRegister.side_effect = lambda name: mock.Mock(
+            GetValueAsUnsigned=lambda error: values[name])
+        nav = CodeNavigation(debugger)
+        nav.instructions = mock.Mock(return_value=[
+            dict(addr=0x1000, mn='blr', ops='x16', comment='')])
+        nav.preview = mock.Mock(side_effect={0x14000:'read', 0x20000:'buffer'}.__getitem__)
+        lines = nav.info(0x1000)['lines']
+        self.assertIn('fd (w0) = 0xffffffff (-1)', lines)
+        self.assertIn('buffer (x1) = 0x20000 buffer', lines)
+        self.assertIn('length (x2) = 0x30000', lines)
+
+    def test_short_reads_and_unavailable_registers_are_not_values(self):
+        debugger = mock.Mock()
+        debugger.process.GetState.return_value = lldb.eStateStopped
+        frame = debugger.frame.return_value
+        frame.GetPC.return_value = 0x1000
+        frame.GetFrameID.return_value = 0
+        frame.FindRegister.return_value.GetValueAsUnsigned.return_value = 0x10000
+        nav = CodeNavigation(debugger)
+        nav.instructions = mock.Mock(return_value=[
+            dict(addr=0x1000, mn='ldr', ops='x0, [x1]', comment='')])
+        for data, message in ((b'', 'unreadable'), (b'\x01\x02', 'partial read (2/8 bytes)')):
+            debugger.read_memory.return_value = data
+            lines = nav.info(0x1000)['lines']
+            self.assertIn(message, lines[-1])
+            self.assertFalse(any(s.startswith('Value:') for s in lines))
+
+        def unavailable(error):
+            error.SetErrorString('no register context')
+            return 0
+        frame.FindRegister.return_value.GetValueAsUnsigned.side_effect = unavailable
+        debugger.read_memory.reset_mock()
+        self.assertFalse(nav.info(0x1000)['links'])
+        debugger.read_memory.assert_not_called()
+
+    def test_pointer_preview_is_bounded_and_only_copies_complete_strings(self):
+        def read(address, size):
+            return (address + 8).to_bytes(8, 'little')
+        reader = mock.Mock(side_effect=read)
+        preview_address(0x10000, None, reader)
+        self.assertEqual(reader.call_count, 3)
+        self.assertEqual(preview_address(0x10000, None, lambda *_: b'').text, '')
+        long = preview_address(0x10000, None, lambda *_: b'a' * 64)
+        self.assertTrue(long.text.endswith('…'))
+        self.assertIsNone(long.string)
+        self.assertIsNone(preview_address(0x10000, None, lambda *_: b'broken\xff\0').string)
+        text = 'sample "a"\n次'
+        self.assertEqual(preview_address(0x10000, None, lambda *_: text.encode()+b'\0').string, text)
 
     def test_location_distinguishes_system_image_library_and_unresolved(self):
         from GUI.server.snapshot import code_location

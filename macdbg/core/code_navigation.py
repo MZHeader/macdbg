@@ -4,11 +4,27 @@ import os
 
 import lldb
 
-from .disasm import DisasmRow, _branch_target, _evaluate_condition, _parse_adrp_imm, _first_hex_addr
+from .disasm import DisasmRow, _branch_target, _evaluate_condition
 from .code_flow import reference_candidates
+from .arm64_operands import memory_access
+from .pointer_preview import preview_address
+from .registers import read_unsigned
 
 INDIRECT = {'br', 'blr', 'braa', 'brab', 'braaz', 'brabz', 'blraa', 'blrab', 'blraaz', 'blrabz'}
 CONDITIONAL = {'cbz', 'cbnz', 'tbz', 'tbnz'}
+
+# Fixed arguments only. In particular, optional arguments need a concrete ABI
+# and signature, and an integer such as a length must not be dereferenced.
+CALL_ARGUMENTS = {
+    'open': ('path', 'flags'), 'openat': ('dirfd', 'path', 'flags'),
+    'read': ('fd', 'buffer', 'length'), 'write': ('fd', 'buffer', 'length'),
+    'mprotect': ('address', 'length', 'protection'),
+    'ptrace': ('request', 'pid', 'address', 'data'),
+    'strcmp': ('left', 'right'), 'memcmp': ('left', 'right', 'length'),
+    'memcpy': ('destination', 'source', 'length'),
+    'objc_msgSend': ('receiver', 'selector'),
+}
+INT_ARGUMENTS = {'dirfd', 'fd', 'flags', 'protection', 'request', 'pid', 'data'}
 
 
 def branch_kind(mnemonic):
@@ -79,21 +95,16 @@ class CodeNavigation:
                  'ops':i.GetOperands(target) or '', 'comment':i.GetComment(target) or ''} for i in instructions]
 
     def preview(self, address):
-        symbol = self.dbg.target.ResolveLoadAddress(address).GetSymbol()
-        if symbol.IsValid() and symbol.GetName():
-            start = symbol.GetStartAddress().GetLoadAddress(self.dbg.target)
-            return '{}+{:#x}'.format(symbol.GetName(),address-start)
-        data = self.dbg.read_memory(address,64)
-        text = data.split(b'\0',1)[0]
-        return repr(text.decode('ascii')) if len(text) >= 4 and all(32 <= b < 127 for b in text) else ''
+        return preview_address(address, self.dbg.target, self.dbg.read_memory).text
 
-    def info(self, address):
+    def info(self, address, *, allow_live=True):
         rows = self.instructions(address,1)
         if not rows:
             return {'addr':address, 'lines':['Instruction unavailable'], 'links':[]}
         row, d = rows[0], self.dbg
         frame = d.frame()
-        live = bool(frame and frame.IsValid() and address == frame.GetPC() and d.process.GetState() == lldb.eStateStopped)
+        live = bool(allow_live and frame and frame.IsValid() and frame.GetFrameID() == 0
+                    and address == frame.GetPC() and d.process.GetState() == lldb.eStateStopped)
         lines, links = [], []
         target = _branch_target(row['ops']) if row['mn'] in ('b','bl') or branch_kind(row['mn']) == 'conditional' else None
         if target is not None:
@@ -101,65 +112,51 @@ class CodeNavigation:
         if not live:
             return {**row, 'live':False, 'has_context':bool(links), 'lines':['Static selection — register-dependent values are shown only at the current PC.'], 'links':links}
         def reg(name):
-            if name in ('xzr','wzr'):
-                return 0
-            value = frame.FindRegister(name)
-            return value.GetValueAsUnsigned() if value.IsValid() else None
+            return read_unsigned(frame, name)
         if branch_kind(row['mn']) == 'conditional':
             taken = _evaluate_condition(DisasmRow(address,b'',row['mn'],row['ops'],'',True),frame)
             lines.append('Branch: ' + ('taken' if taken else 'not taken') if taken is not None else 'Branch outcome unavailable')
-            names = re.findall(r'\b[wx]\d+\b',row['ops']) or ['cpsr']
-            lines += ['{} = {}'.format(name,hex(reg(name))) for name in names if reg(name) is not None]
-        match = re.search(r'\[(x\d+|sp|fp|lr)([^\]]*)\]',row['ops'])
-        if match and row['mn'].startswith(('ld','st')):
-            base, rest = reg(match[1]), match[2].strip().lstrip(',').strip()
-            offset = 0
-            known = base is not None
-            if rest:
-                immediate = re.fullmatch(r'#?(-?(?:0x[\da-fA-F]+|\d+))',rest)
-                index = re.fullmatch(r'([wx]\d+)(?:,\s*(lsl|uxtw|sxtw|sxtx)\s*#?(\d+))?',rest)
-                if immediate:
-                    offset = int(immediate[1],0)
-                elif index and reg(index[1]) is not None:
-                    offset = reg(index[1])
-                    if index[2] in ('sxtw','sxtx'):
-                        bits = 32 if index[2] == 'sxtw' else 64
-                        offset = (offset & ((1 << bits)-1)) - ((1 << bits) if offset & (1 << (bits-1)) else 0)
-                    offset <<= int(index[3] or 0)
+            names = re.findall(r'\b(?:[wx](?:\d+|zr)|fp|lr)\b',row['ops']) or ['cpsr']
+            for name in names:
+                value = reg(name)
+                lines.append(f"{name} = {hex(value) if value is not None else 'unavailable'}")
+        if row['mn'].startswith(('ld', 'st')):
+            access = memory_access(row['mn'], row['ops'], reg)
+            if access:
+                effective = int(access['address'], 16)
+                width = access['size']
+                data = d.read_memory(effective, width)
+                phase = ' · before store' if access['access'] == 'write' else ''
+                lines.append(f'Effective address: {effective:#x} · {width} byte{"s" if width != 1 else ""}{phase}')
+                if not data:
+                    lines.append('Memory: unreadable')
+                elif len(data) != width:
+                    lines.append(f"Memory: {data.hex(' ')} · partial read ({len(data)}/{width} bytes)")
                 else:
-                    known = False
-            if known:
-                effective = (base+offset) & ((1 << 64)-1)
-                first = row['ops'].split(',')[0].strip()
-                width = 16 if first.startswith('q') else 8 if first.startswith(('x','d')) else 4
-                if row['mn'].endswith('b'): width = 1
-                elif row['mn'].endswith('h'): width = 2
-                elif row['mn'] in ('ldrsw','ldursw'): width = 4
-                if row['mn'].startswith(('ldp','stp')): width *= 2
-                data = d.read_memory(effective,width)
-                lines.append('Effective address: {:#x} · {} bytes{}'.format(effective,width,' · before store' if row['mn'].startswith('st') else ''))
-                lines.append('Memory: ' + (data.hex(' ') if data else 'unreadable'))
-                if 0 < len(data) <= 8:
-                    value = int.from_bytes(data,'little')
-                    lines.append('Value: {:#x} {}'.format(value,self.preview(value)))
-                links.append({'addr':effective,'label':'Effective address','pane':'memory'})
+                    lines.append('Memory: ' + data.hex(' '))
+                    pair = row['mn'] in ('ldp', 'ldpsw', 'ldnp', 'stp', 'stnp')
+                    size = width // 2 if pair else width
+                    for offset in range(0, width, size):
+                        value = int.from_bytes(data[offset:offset+size], 'little')
+                        label = f'Value {offset // size + 1}' if pair else 'Value'
+                        hint = self.preview(value) if size == 8 else ''
+                        lines.append(f'{label}: {value:#x} {hint}'.rstrip())
+                links.append({'addr':access['address'],'label':'Effective address','pane':'memory'})
             else:
-                lines.append('Addressing mode not decoded; raw operands shown.')
+                lines.append('Memory access unavailable for these operands.')
         if row['mn'] in INDIRECT:
             operand = row['ops'].split(',')[0].strip()
             value = reg(operand)
             if value is not None:
                 lines.append('Live {} = {:#x} (register value; not an observed edge)'.format(operand,value))
-                links.append({'addr':value,'label':'Indirect target register'})
+                links.append({'addr':hex(value),'label':'Indirect target register'})
+                target = value
         if row['mn'] in ('bl','blr','blraa','blrab','blraaz','blrabz'):
             name = row['comment'] or (self.preview(target) if target else '')
             lines.append('Call: '+(name or 'indirect / unknown signature'))
-            signature = next((key for key in ('openat','open','read','write','mprotect','ptrace','strcmp','memcmp','memcpy','objc_msgSend') if re.search(r'\b'+key+r'\b',name)),None)
-            labels = {'open':['path','flags'], 'openat':['dirfd','path','flags'], 'read':['fd','buffer','length'],
-                      'write':['fd','buffer','length'], 'mprotect':['address','length','protection'],
-                      'ptrace':['request','pid','address','data'], 'strcmp':['left','right'],
-                      'memcmp':['left','right','length'], 'memcpy':['destination','source','length'],
-                      'objc_msgSend':['receiver','selector']}.get(signature)
+            # An exact import or symbol, never a substring like Reader::read().
+            signature = name.removeprefix('symbol stub for: ').rsplit('`', 1)[-1].removeprefix('_')
+            labels = CALL_ARGUMENTS.get(signature)
             if not labels:
                 # Register contents alone cannot tell us how many arguments a
                 # call takes. Keep the full bank available for inspection.
@@ -167,21 +164,30 @@ class CodeNavigation:
                 for index in range(8):
                     key = 'x' + str(index)
                     value = reg(key)
+                    text = f'{key} = unavailable'
                     if value is not None:
                         preview = self.preview(value) if value else ''
                         text = '{} = {:#x} {}'.format(key, value, preview).rstrip()
-                        registers.append({'text': text, 'zero': value == 0})
+                    registers.append({'text': text, 'zero': value == 0})
                 return {**row, 'live': True, 'lines': lines, 'links': links,
                         'call_registers': registers}
-            for index,label in enumerate(labels):
-                value = reg('x'+str(index))
-                if value is not None:
-                    preview = self.preview(value) if value else ''
-                    lines.append('{} (x{}) = {:#x} {}'.format(label,index,value,preview).rstrip())
-                    if label=='flags' and signature in ('open','openat'):
-                        access = {os.O_RDONLY:'O_RDONLY',os.O_WRONLY:'O_WRONLY',os.O_RDWR:'O_RDWR'}.get(value & os.O_ACCMODE,'unknown access')
-                        names = [access]+[key for key in ('O_CREAT','O_TRUNC','O_APPEND','O_EXCL','O_NONBLOCK') if value & getattr(os,key)]
-                        lines.append('Open flags: '+' | '.join(names))
+            for index, label in enumerate(labels):
+                key = ('w' if label in INT_ARGUMENTS else 'x') + str(index)
+                value = reg(key)
+                if value is None:
+                    lines.append(f'{label} ({key}) = unavailable')
+                    continue
+                hint = ''
+                if label in INT_ARGUMENTS:
+                    if label in ('dirfd', 'fd', 'pid') and value >= 1 << 31:
+                        hint = f'({value - (1 << 32)})'
+                elif value and label != 'length':
+                    hint = self.preview(value)
+                lines.append(f'{label} ({key}) = {value:#x} {hint}'.rstrip())
+                if label == 'flags':
+                    access = {os.O_RDONLY:'O_RDONLY',os.O_WRONLY:'O_WRONLY',os.O_RDWR:'O_RDWR'}.get(value & os.O_ACCMODE,'unknown access')
+                    names = [access]+[key for key in ('O_CREAT','O_TRUNC','O_APPEND','O_EXCL','O_NONBLOCK') if value & getattr(os,key)]
+                    lines.append('Open flags: '+' | '.join(names))
         return {**row,'live':True,'has_context':bool(lines or links),'lines':lines or ['No additional dynamic information for this instruction.'],'links':links}
 
     def arm_observation(self):

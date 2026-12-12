@@ -6,6 +6,10 @@ from typing import Callable, List, Optional
 
 import lldb
 
+from .arm64_operands import memory_access
+from .pointer_preview import preview_address
+from .registers import read_unsigned
+
 
 @dataclass
 class DisasmRow:
@@ -27,17 +31,6 @@ class DisasmRow:
 _INT_RE = re.compile(r"#-?(?:0x[0-9a-fA-F]+|\d+)")
 _HEX_ADDR_RE = re.compile(r"0x[0-9a-fA-F]+")
 _REG_RE = re.compile(r"\b([xw](?:[12]?\d|3[01])|sp|xzr|wzr|lr|fp)\b", re.IGNORECASE)
-
-
-def _parse_imm(s: str) -> Optional[int]:
-    m = _INT_RE.search(s)
-    if not m:
-        return None
-    tok = m.group(0)[1:]
-    try:
-        return int(tok, 16) if tok.lower().startswith("0x") or tok.startswith("-0x") else int(tok)
-    except ValueError:
-        return None
 
 
 def _first_reg(operands: str) -> Optional[str]:
@@ -85,46 +78,7 @@ def _parse_adrp_imm(operands: str) -> Optional[int]:
 
 
 def _preview_addr(read_mem, target: lldb.SBTarget, addr: int) -> str:
-    if addr < 0x10000:
-        return ""
-    if target and target.IsValid():
-        sb = target.ResolveLoadAddress(addr)
-        if sb.IsValid():
-            sym = sb.GetSymbol()
-            if sym.IsValid() and sym.GetName():
-                name = sym.GetName()
-                start = sym.GetStartAddress().GetLoadAddress(target)
-                offset = addr - start if start != lldb.LLDB_INVALID_ADDRESS else 0
-                if offset == 0:
-                    return name
-                if 0 < offset < 0x100000:
-                    return "{}+{:#x}".format(name, offset)
-    if read_mem is None:
-        return ""
-    data = read_mem(addr, 48)
-    if not data:
-        return ""
-    printable = 0
-    end = len(data)
-    for i, b in enumerate(data):
-        if 32 <= b < 127 or b in (9,):
-            printable += 1
-        elif b == 0:
-            end = i
-            break
-        else:
-            end = i
-            break
-    if end >= 5 and printable / max(1, end) > 0.85:
-        s = data[:end].decode("ascii", errors="replace")
-        return '"{}"'.format(s[:60] + ("…" if end > 60 else ""))
-    if len(data) >= 8:
-        ptr = int.from_bytes(data[:8], "little")
-        if ptr >= 0x10000:
-            sub = _preview_addr(read_mem, target, ptr)
-            if sub:
-                return "-> {}".format(sub)
-    return ""
+    return preview_address(addr, target, read_mem).text
 
 
 def _annotate_pairs(rows: List[DisasmRow], read_mem, target: lldb.SBTarget) -> None:
@@ -133,7 +87,7 @@ def _annotate_pairs(rows: List[DisasmRow], read_mem, target: lldb.SBTarget) -> N
     for i, row in enumerate(rows):
         if row.mnemonic.lower() != "adrp":
             continue
-        page = _first_hex_addr(row.operands)
+        page = _first_hex_addr(row.operands) if '#' not in row.operands else None
         if page is None:
             imm_val = _parse_adrp_imm(row.operands)
             if imm_val is None:
@@ -145,12 +99,17 @@ def _annotate_pairs(rows: List[DisasmRow], read_mem, target: lldb.SBTarget) -> N
         for j in range(i + 1, min(i + 6, len(rows))):
             nxt = rows[j]
             mn = nxt.mnemonic.lower()
+            if mn.startswith(('b', 'ret', 'cb', 'tb', 'svc', 'hlt', 'eret')):
+                break
             base = _addr_base_reg(nxt.operands)
             if mn == "add" and base == reg:
-                imm = _parse_imm(nxt.operands)
-                if imm is None:
+                # A register-index shift (e.g. x3, lsl #3) is not an offset.
+                fields = [s.strip() for s in nxt.operands.split(',')]
+                if len(fields) not in (3, 4) or not _INT_RE.fullmatch(fields[2]):
                     break
-                effective = page + imm
+                if len(fields) == 4 and fields[3] != 'lsl #12':
+                    break
+                effective = page + (int(fields[2][1:], 0) << (12 if len(fields) == 4 else 0))
                 preview = _preview_addr(read_mem, target, effective)
                 if preview:
                     nxt.inline_hint = "= {:#x}  {}".format(effective, preview)
@@ -159,13 +118,16 @@ def _annotate_pairs(rows: List[DisasmRow], read_mem, target: lldb.SBTarget) -> N
                 dest = nxt.operands.split(",", 1)[0].strip()
                 if dest[:1].lower() in "dsqvhb" and dest[1:2].isdigit():
                     break
-                imm = _parse_imm(nxt.operands) or 0
-                addr = page + imm
+                access = memory_access(mn, nxt.operands, {reg: page})
+                if not access:
+                    break
+                addr = int(access['address'], 16)
                 preview = _preview_addr(read_mem, target, addr)
                 if preview:
                     nxt.inline_hint = "load @ {:#x}  {}".format(addr, preview)
                 break
-            if _first_reg(nxt.operands) == reg:
+            # A W-register write clobbers the corresponding X register.
+            if any(r == reg or r == 'w' + reg[1:] for r in _REG_RE.findall(nxt.operands)):
                 break
 
 
@@ -374,17 +336,16 @@ def _evaluate_condition(row: DisasmRow, frame: "lldb.SBFrame") -> Optional[bool]
         rn = _first_reg(ops)
         if rn is None:
             return None
-        v = frame.FindRegister(rn)
-        if not v.IsValid():
+        val = read_unsigned(frame, rn)
+        if val is None:
             return None
-        val = v.GetValueAsUnsigned()
         return (val == 0) if mn == "cbz" else (val != 0)
     if mn in ("tbz", "tbnz"):
         rn = _first_reg(ops)
         if rn is None:
             return None
-        v = frame.FindRegister(rn)
-        if not v.IsValid():
+        val = read_unsigned(frame, rn)
+        if val is None:
             return None
         imms = _INT_RE.findall(ops)
         if not imms:
@@ -394,16 +355,14 @@ def _evaluate_condition(row: DisasmRow, frame: "lldb.SBFrame") -> Optional[bool]
             bit = int(bit_tok, 16) if bit_tok.lower().startswith("0x") else int(bit_tok)
         except ValueError:
             return None
-        val = v.GetValueAsUnsigned()
         bit_set = ((val >> bit) & 1) == 1
         return (not bit_set) if mn == "tbz" else bit_set
     if not mn.startswith("b."):
         return None
     cond = mn[2:]
-    cpsr = frame.FindRegister("cpsr")
-    if not cpsr.IsValid():
+    v = read_unsigned(frame, "cpsr")
+    if v is None:
         return None
-    v = cpsr.GetValueAsUnsigned()
     n = (v >> 31) & 1
     z = (v >> 30) & 1
     c = (v >> 29) & 1
