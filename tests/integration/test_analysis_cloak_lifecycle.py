@@ -23,10 +23,12 @@ class TargetLifecycleTests(unittest.TestCase):
             import json
             from macdbg.agent.session import AgentSession
             from GUI.server.engine import Engine
+            from GUI.server.workspace import Workspace
             from tests.integration.support import FIXTURE, LATE_IOKIT_FIXTURE
             s = AgentSession()
             e = Engine.__new__(Engine)
             e.dbg, e.tracer = s.dbg, s.tracer
+            e.workspace = Workspace(e.dbg, e._hidden_bp_ids)
             e._console = lambda *a, **k: None
             e._emit_state = lambda: None
             e.submit = lambda *a: None
@@ -72,6 +74,7 @@ class TargetLifecycleTests(unittest.TestCase):
             messages = []
             e._console = lambda text, **k: messages.append(text)
             e._emit_state = lambda: None
+            e.submit = lambda *a: None
             child = subprocess.Popen([str(FIXTURE), "wait"])
             old_process = None
             try:

@@ -118,10 +118,8 @@ def main() -> int:
     p.add_argument("--attach", type=int, default=None)
     p.add_argument("--port", type=int, default=0)
     p.add_argument("--stop-at", choices=("entry", "loader"), default="entry")
-    argv = [a for a in sys.argv[1:]
-            if not a.startswith("-psn_") and not a.startswith("-NS")
-            and not a.startswith("-Apple")]
-    ns = p.parse_args(argv)
+    from macdbg.core.launch import gui_arguments
+    ns = p.parse_args(gui_arguments(sys.argv[1:]))
 
     # Single instance: if one is already running, just focus its window and
     # exit — don't spin up a second backend / browser window (e.g. when the

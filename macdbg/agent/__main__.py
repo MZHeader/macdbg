@@ -14,6 +14,7 @@ Run via ./agent.sh (sets PYTHONPATH the same way macdbg.sh does), e.g.:
 import argparse
 import fcntl
 import json
+import math
 import os
 import socket
 import subprocess
@@ -105,6 +106,13 @@ def _session_socket_in_use(sdir: str) -> bool:
 
 
 def cmd_start(ns) -> int:
+    if ns.attach is not None and not 0 < ns.attach <= 0x7fffffff:
+        print(json.dumps({"ok": False, "error": "Enter a valid positive PID."}))
+        return 1
+    timeout = getattr(ns, "boot_timeout", 30)
+    if not math.isfinite(timeout) or timeout <= 0:
+        print(json.dumps({"ok": False, "error": "--boot-timeout must be finite and positive"}))
+        return 1
     if ns.attach is not None and ns.program:
         print(json.dumps({"ok": False, "error":
                            "give either a program path or --attach <pid>, not both "
@@ -121,7 +129,20 @@ def cmd_start(ns) -> int:
         print(json.dumps({"ok": False, "error": name_err}))
         return 1
     sdir = _session_dir(name)
-    os.makedirs(sdir, exist_ok=True)
+    # Check the actual byte length before launching any target. Darwin's
+    # sockaddr_un.sun_path has room for 104 bytes including the terminator.
+    if len(os.fsencode(os.path.join(sdir, "ctl.sock"))) >= 104:
+        print(json.dumps({"ok": False, "error":
+                          "Control socket path too long. Shorten MACDBG_STATE_DIR or --session."}))
+        return 1
+    try:
+        os.makedirs(sdir, mode=0o700, exist_ok=True)
+        if os.path.islink(sdir):
+            raise OSError("Session directories cannot be symbolic links.")
+        os.chmod(sdir, 0o700)
+    except OSError as error:
+        print(json.dumps({"ok": False, "error": str(error)}))
+        return 1
     with open(os.path.join(sdir, ".lifecycle.lock"), "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if _session_socket_in_use(sdir):
@@ -138,6 +159,8 @@ def _cmd_start_locked(ns, name: str, sdir: str) -> int:
     repo_root = os.path.dirname(os.path.dirname(here))
     argv = [sys.executable, "-m", "macdbg.agent.server", "--session-dir", sdir]
     argv += ["--stop-at", getattr(ns, "stop_at", "entry")]
+    if getattr(ns, "pause_on_exit", False):
+        argv.append("--pause-on-exit")
     if getattr(ns, 'inherit_env', False):
         argv.append('--inherit-env')
     if getattr(ns, 'cwd', None):
@@ -154,10 +177,10 @@ def _cmd_start_locked(ns, name: str, sdir: str) -> int:
                                 start_new_session=True)
     finally:
         log.close()
-    deadline = time.time() + ns.boot_timeout
+    deadline = time.monotonic() + ns.boot_timeout
     meta_published = False
     try:
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             meta = _read_meta(name)
             if meta and meta["pid"] == proc.pid:
                 meta_published = True
@@ -178,17 +201,22 @@ def _cmd_start_locked(ns, name: str, sdir: str) -> int:
             _cleanup_session_files(sdir)
 
     from .client import send_command, ClientError
-    resp = send_command(meta["socket"], "boot")
-    boot = resp.get("boot") or {}
-    boot_ok = bool(boot.get("ok", True))
+    try:
+        resp = send_command(meta["socket"], "boot", recv_timeout=5)
+        boot = resp.get("boot") or {"ok": False, "error": "Missing debugger startup state"}
+    except ClientError as error:
+        boot = {"ok": False, "error": str(error)}
+    boot_ok = bool(boot.get("ok"))
     if not boot_ok:
         # A session whose target never loaded (bad path, bad pid, ...) is
         # useless -- don't leave its daemon running forever waiting for a
         # caller to remember to `stop` it.
         try:
             send_command(meta["socket"], "quit", recv_timeout=2)
-        except ClientError:
-            pass
+            proc.wait(timeout=5)
+        except (ClientError, subprocess.TimeoutExpired):
+            _terminate_and_reap(proc)
+        _cleanup_session_files(sdir)
     print(json.dumps({"ok": boot_ok, "session": name, "session_dir": sdir,
                        "pid": meta["pid"], "boot": boot}))
     return 0 if boot_ok else 1
@@ -212,12 +240,12 @@ def cmd_cmd(ns) -> int:
         print(json.dumps({"ok": False, "error": "--json must be a JSON object, got {}".format(
             type(args).__name__)}))
         return 1
-    if ns.timeout is not None and ns.timeout < 0:
+    if ns.timeout is not None and (not math.isfinite(ns.timeout) or ns.timeout < 0):
         # socket.settimeout() raises ValueError on a negative value, and
         # there's no "-1 means infinite" convention documented anywhere for
         # this CLI -- reject it here with a clean error instead of letting
         # an uncaught ValueError traceback out of send_command below.
-        print(json.dumps({"ok": False, "error": "--timeout must not be negative, got {}".format(ns.timeout)}))
+        print(json.dumps({"ok": False, "error": "--timeout must be finite and non-negative"}))
         return 1
     if ns.timeout is not None:
         args.setdefault("timeout", ns.timeout)
@@ -349,6 +377,8 @@ def main() -> int:
     sp.add_argument('--env', action='append', default=[], help='Set target NAME=value (repeatable)')
     sp.add_argument('--inherit-env', action='store_true', help='Inherit the debugger environment')
     sp.add_argument("--boot-timeout", type=float, default=30.0)
+    sp.add_argument("--pause-on-exit", action="store_true",
+                    help="Pause before the first supported exit or abort call, including initializers")
     sp.add_argument("--stop-at", choices=("entry", "loader"), default="entry",
                     help="loader stops before initializers; entry advances to main")
     sp.set_defaults(func=cmd_start)

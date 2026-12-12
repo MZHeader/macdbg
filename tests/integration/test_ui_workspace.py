@@ -27,6 +27,49 @@ class WorkspaceIntegrationTests(unittest.TestCase):
         self.assertTrue(any('1122334455667788' in line for line in info['lines']),info)
         self.assertFalse(self.ws.command('instruction',{'address':hex(address+4)})['live'])
 
+    def test_invalid_execution_locations_do_not_move_or_resume(self):
+        dbg = self.session.dbg
+        pc = dbg.pc()
+        self.assertFalse(dbg.run_to_address(self.ws.address('ui_buffer'))[0])
+        self.assertFalse(dbg.run_to_address(pc + 1)[0])
+        self.assertFalse(self.session.dispatch('set_pc', {'addr': pc + 1})['ok'])
+        self.assertEqual(dbg.pc(), pc)
+        dest = self.ws.address('ui_marker')
+        self.assertTrue(dbg.run_to_address(dest)[0])
+        stop = self.session.dispatch('wait', {'timeout': 10})
+        self.assertEqual(stop['event'], 'stop', stop)
+        self.assertEqual(dbg.pc(), dest)
+
+    def test_memory_ranges_and_partial_reads_are_explicit(self):
+        address = self.ws.address('ui_buffer')
+        read = self.session.dispatch('read_memory', {'addr': address, 'size': 8})
+        self.assertTrue(read['complete'])
+        self.assertEqual(read['bytes_read'], 8)
+        for addr, size in ((-1, 10), (2**64 - 1, 2), (address, -1), (address, 2**32)):
+            self.assertFalse(self.session.dispatch('read_memory', {'addr': addr, 'size': size})['ok'])
+        with patch.object(self.session.dbg, 'read_memory', return_value=b'abc'):
+            partial = self.session.dispatch('read_memory', {'addr': address, 'size': 8})
+            self.assertFalse(partial['complete'])
+            self.assertEqual(partial['bytes_read'], 3)
+            edit = self.session.dispatch('write_memory', {'addr': address, 'hex': '00000000'})
+            self.assertFalse(edit['ok'])
+        self.assertEqual(self.session.dbg.read_memory(address, 8).hex(), read['hex'])
+
+    def test_edit_dialog_cannot_write_to_a_new_stop_or_thread(self):
+        dbg = self.session.dbg
+        context = dict(run_id=dbg.run.id, stop_id=dbg.process.GetStopID(),
+                       thread_id=str(dbg.process.GetSelectedThread().GetThreadID()))
+        edit = dict(context, address='ui_buffer', hex='45')
+        for stale in (dict(run_id='old'), dict(thread_id='0'), dict(stop_id=-1)):
+            with self.assertRaisesRegex(ValueError, 'changed'):
+                self.ws.command('edit_memory', {**edit, **stale})
+        self.ws.command('edit_memory', edit)
+        self.assertEqual(self.session.dispatch('step_in', {'timeout':5})['event'], 'stop')
+        with self.assertRaisesRegex(ValueError, 'changed'):
+            self.ws.command('edit_register', dict(context, name='x0', value='5'))
+        with self.assertRaisesRegex(ValueError, 'changed'):
+            self.ws.command('undo', context)
+
     def test_view_navigation_keeps_pc_and_rejects_stale_stops(self):
         from GUI.server.engine import Engine
         e = Engine(str(FIXTURE_DIR/'ui_fixture'), [])

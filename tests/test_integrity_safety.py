@@ -43,6 +43,9 @@ class Breakpoint:
     def GetNumLocations(self):
         return len(self.locations)
 
+    def GetNumResolvedLocations(self):
+        return sum(loc.IsEnabled() and loc.IsResolved() for loc in self.locations) if self.enabled else 0
+
     def GetLocationAtIndex(self, index):
         return self.locations[index]
 

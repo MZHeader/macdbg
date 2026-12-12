@@ -20,6 +20,17 @@ int main(int argc, char **argv) {
     struct sigaction action = {.sa_sigaction=handler, .sa_flags=SA_SIGINFO};
     sigemptyset(&action.sa_mask);
     sigaction(SIGUSR1, &action, NULL);
+    if (!strcmp(argv[1], "preferences")) {
+        CFLocaleRef locale = CFLocaleCopyCurrent();
+        CFArrayRef languages = CFLocaleCopyPreferredLanguages();
+        CFTimeZoneRef zone = CFTimeZoneCopySystem();
+        if (!locale || !languages || !zone) return 4;
+        CFRelease(locale);
+        CFRelease(languages);
+        CFRelease(zone);
+        puts("PREFERENCES_COMPLETE");
+        return 0;
+    }
     if (!strcmp(argv[1], "reachability")) {
         SCNetworkReachabilityRef reference=SCNetworkReachabilityCreateWithName(NULL,"connectivity.macdbg.invalid");
         if (!reference) return 14;

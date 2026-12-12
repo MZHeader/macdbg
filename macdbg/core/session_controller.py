@@ -1,7 +1,8 @@
 """Shared stop interpretation for native GUI and headless sessions."""
 import lldb
+from .breakpoints import breakpoint_locations
 
-ANALYSIS_COMMANDS = {'investigation','patch_action','memory_export','memory_map','memory_monitor','memory_snapshot','memory_compare',
+ANALYSIS_COMMANDS = {'exit_watch','investigation','patch_action','memory_export','memory_map','memory_monitor','memory_snapshot','memory_compare',
                      'execution_guard','queue_defense','identity_profile','analysis_events','tracer_config','scan_syscalls',
                      'instruction_trace', 'signal_policy', 'related_processes', 'syscall_monitor', 'offline_network'}
 
@@ -15,6 +16,10 @@ def analysis_command(debugger, tracer, command, args):
             raise ValueError('expected an integer')
         return int(value,0) if isinstance(value,str) else int(value)
     memory = debugger.memory_analysis
+    if command == 'exit_watch':
+        if args:
+            debugger.exit_watch.configure(**args)
+        return debugger.exit_watch.status()
     if command == 'investigation':
         from .investigation import command as investigate
         return investigate(debugger, tracer, **args)
@@ -81,6 +86,10 @@ def prepare_stop(debugger, observed_ns, log):
     if hasattr(debugger, 'instruction_trace'):
         debugger.instruction_trace.observe_stop()
     debugger.auto_clock.observe_stop(observed_ns)
+    watch = getattr(debugger, 'exit_watch', None)
+    if watch and watch.observe() is True:
+        debugger.cancel_user_step()
+        return 'visible'
     recovery = recover_owned_hardware_stop(debugger, log)
     if recovery is not None:
         return recovery
@@ -110,7 +119,7 @@ def prepare_stop(debugger, observed_ns, log):
 
 
 def breakpoint_ids(thread):
-    return [thread.GetStopReasonDataAtIndex(i) for i in range(0, thread.GetStopReasonDataCount(), 2)]
+    return [bid for bid, _ in breakpoint_locations(thread)]
 
 
 def handle_defenses(debugger, log):
@@ -148,6 +157,8 @@ def handle_defenses(debugger, log):
 
 
 def log_trace_stop(debugger, tracer, emit):
+    """Record trace events. Return false if the stop should remain visible."""
+    from .tracer import ENVIRONMENT_QUERIES
     process = debugger.process
     if not process or not process.IsValid():
         return False
@@ -173,6 +184,21 @@ def log_trace_stop(debugger, tracer, emit):
     if bid is not None:
         hit = tracer.hit_from(thread.GetFrameAtIndex(0), process, bp_id=bid)
         if hit is not None:
+            if (tracer.pause_on_query and hit.details.get('symbol') in ENVIRONMENT_QUERIES
+                    and not debugger.in_user_step() and len(ids) == 1):
+                # Frameworks can perform dozens of nested queries. Only pause
+                # when LLDB can attribute frame 1 to the main executable.
+                caller = thread.GetFrameAtIndex(1)
+                if (caller.IsValid() and caller.GetModule().GetFileSpec()
+                        == debugger.target.GetExecutable()):
+                    context = debugger.process_call_context(thread)
+                    if 'call_site' in context:
+                        hit.details['call_site'] = hex(context['call_site'])
+                    debugger.query_stop = dict(context, stop_id=process.GetStopID(),
+                                               reason='environment_query', symbol=hit.details['symbol'],
+                                               text='[stop] ' + hit.call)
+                    emit(hit.category, hit.call, hit.details)
+                    return False
             emit(hit.category, hit.call, hit.details)
     return True
 
@@ -195,10 +221,21 @@ def describe_stop(debugger) -> dict:
         sym = frame.GetFunctionName() or (
             frame.GetSymbol().GetName() if frame.GetSymbol().IsValid() else "") or ""
     info = {"pc": pc, "function": sym, "thread_id": thread.GetThreadID(), "reason_code": reason}
+    for hit in (getattr(getattr(debugger, 'exit_watch', None), 'hit', None),
+                getattr(debugger, 'query_stop', None)):
+        if (isinstance(hit, dict) and hit['pid'] == process.GetProcessID()
+                and hit['stop_id'] == process.GetStopID()
+                and hit['tid'] == thread.GetThreadID() and hit['pc'] == pc):
+            return {**info, **hit}
     where = " in {}".format(sym) if sym else ""
-    if reason == lldb.eStopReasonBreakpoint and thread.GetStopReasonDataCount() >= 1:
-        bp_id = thread.GetStopReasonDataAtIndex(0)
-        loc_id = thread.GetStopReasonDataAtIndex(1) if thread.GetStopReasonDataCount() >= 2 else 0
+    if reason == lldb.eStopReasonBreakpoint:
+        location = next(breakpoint_locations(thread), None)
+        if location is None:
+            desc = thread.GetStopDescription(256) or 'LLDB breakpoint'
+            info.update(reason="other", description=desc,
+                        text="[stop] {} at {:#x}{}".format(desc, pc, where))
+            return info
+        bp_id, loc_id = location
         bp = debugger.target.FindBreakpointByID(bp_id) if debugger.target else None
         cond = (bp.GetCondition() if bp and bp.IsValid() else None) or ""
         cond_txt = " (cond: {})".format(cond) if cond and cond.strip() not in ("", "1") else ""

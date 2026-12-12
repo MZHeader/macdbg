@@ -22,7 +22,7 @@ DEFAULTS = {'ui_zoom':100, 'font_size':13, 'left_percent':65, 'top_percent':60, 
             'pinned_registers':['pc','sp','lr','x16'], 'dump_formats':['hex']*4}
 
 
-LAUNCH_CONTROLS = ('deny_attach', 'mach', 'flag_scrubs', 'parent', 'sigtrap',
+LAUNCH_CONTROLS = ('pause_on_exit', 'deny_attach', 'mach', 'flag_scrubs', 'parent', 'sigtrap',
                    'exec_sandbox', 'exec_interactive', 'fork_identity', 'fork_interactive',
                    'analysis_cloak', 'auto_clock', 'all_anti')
 
@@ -169,6 +169,11 @@ class Workspace:
             self.preferences.data['launches'] = [p for p in self.preferences.data['launches'] if p['name']!=args['name']]
             self.preferences.save(); return copy.deepcopy(self.preferences.data)
         self.stopped()
+        if action in ('edit_memory', 'edit_register', 'undo') and 'run_id' in args:
+            process = self.dbg.process
+            if (args['run_id'] != self.dbg.run.id or args.get('stop_id') != process.GetStopID()
+                    or args.get('thread_id') != str(process.GetSelectedThread().GetThreadID())):
+                raise ValueError('The run, stop or thread changed. Review the current value before editing.')
         if action == 'assemble_preview': return self.assemble_preview(args)
         if action == 'assemble_apply': return self.assemble_apply(args['token'])
         if action in ('patch_manifest', 'patch_export', 'patch_import'):

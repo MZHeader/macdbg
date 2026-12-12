@@ -3,6 +3,20 @@ import os
 import re
 
 
+def gui_arguments(argv):
+    """Strip Finder's startup prefix only. AppKit options after the target
+    belong to that executable, including their associated values.
+    """
+    while argv:
+        if argv[0].startswith('-psn_'):
+            argv = argv[1:]
+        elif argv[0].startswith(('-NS', '-Apple')):
+            argv = argv[2:] if len(argv) > 1 and argv[1] in ('YES', 'NO') else argv[1:]
+        else:
+            break
+    return argv
+
+
 def options(inherit=False, environment=None, cwd=None):
     if isinstance(environment, str):
         entries = {}

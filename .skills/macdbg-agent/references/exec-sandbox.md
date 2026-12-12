@@ -11,7 +11,8 @@ Enabling later can still intercept execution, but cannot recover earlier inputs.
 
 Expect `event:"pending_decision"`, with `decision.kind:"exec"`, `symbol`, and
 `command`. The command contains process arguments, source, or approximate script
-reconstruction. GUI equivalents: **Sandbox exec & scripts**, **Prompt on execution**.
+reconstruction. In **Analysis Setup → Processes**, select **Intercept execution**
+and **Prompt on execution**.
 Without interactive mode, calls are blocked automatically.
 
 ```sh

@@ -160,7 +160,7 @@ class Daemon:
                     self.session.dbg.interrupt()
                     _send_json(f, {"ok": True})
                 elif cmd == "status":
-                    _send_json(f, self.session.cmd_status())
+                    _send_json(f, self.session.cmd_status(busy=True))
                 elif cmd == "quit":
                     _send_json(f, {"ok": True, "note": "shutting down after current command finishes"})
                     self._request_shutdown()
@@ -183,6 +183,7 @@ def main(argv=None) -> int:
     p.add_argument('--inherit-env', action='store_true')
     p.add_argument("--program", default=None)
     p.add_argument("--attach", type=int, default=None)
+    p.add_argument("--pause-on-exit", action="store_true")
     p.add_argument("--stop-at", choices=("entry", "loader"), default="entry")
     p.add_argument("args", nargs=argparse.REMAINDER)
     ns = p.parse_args(argv)
@@ -190,6 +191,7 @@ def main(argv=None) -> int:
     if prog_args and prog_args[0] == "--":
         prog_args = prog_args[1:]
     d = Daemon(ns.session_dir, ns.program, prog_args, ns.attach, ns.stop_at)
+    d.session.pause_on_exit = ns.pause_on_exit
     from ..core.launch import options
     d.session.dbg.launch_options = options(ns.inherit_env, '\n'.join(ns.env), ns.cwd)
     return d.run()

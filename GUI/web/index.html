@@ -6,7 +6,7 @@
 <title>macdbg</title>
 <link rel="stylesheet" href="styles.css" /><link rel="stylesheet" href="workspace.css" /><link rel="stylesheet" href="shell.css" />
 </head>
-<body>
+<body spellcheck="false" autocorrect="off" autocapitalize="off">
   <div id="app">
     <!-- Toolbar (the native window supplies the menu bar) -->
     <div class="toolbar">
@@ -68,9 +68,19 @@
           <span id="loader-hint" class="hidden">Program entry stops after initializers. Continue may run to exit.</span>
           <span id="run-warning" role="status"></span>
           <button class="mini hidden" id="pending-review">Review decision</button>
+          <button class="mini hidden" id="exit-caller">Inspect exit caller</button>
           <button class="mini hidden" id="continue-entry">Run to program entry</button>
         </div>
-    <div id="main"><div id="cpu-workspace"><div id="cpu-left"><section class="panel panel-disasm col-left" data-pane="disasm">
+    <div id="main"><div id="cpu-workspace">
+      <section id="session-summary" class="scroll hidden" aria-labelledby="session-heading">
+        <div>
+          <h2 id="session-heading"></h2>
+          <p id="session-detail"></p>
+          <div id="session-actions"></div>
+          <dl id="session-facts"></dl>
+        </div>
+      </section>
+      <div id="cpu-left"><section class="panel panel-disasm col-left" data-pane="disasm">
           <header class="panel-head">
             <span class="dot"></span> Disassembly
             <span class="head-spacer"></span>
@@ -175,7 +185,7 @@
           <div class="console-log scroll" id="console"></div>
           <div class="console-input">
             <span class="cmd-prompt mono">lldb&gt;</span>
-            <input id="cmd" class="mono" placeholder="lldb command — ↑/↓ history · Tab complete · ⌘P palette" spellcheck="false" autocomplete="off" />
+            <input id="cmd" class="mono" placeholder="LLDB command" spellcheck="false" autocomplete="off" autocorrect="off" />
             <div class="completions hidden" id="completions"></div>
           </div>
         </section>

@@ -24,15 +24,19 @@ class FrameworkInteropTests(unittest.TestCase):
                     self.assertTrue(agent.cmd('defense_enable', {'name': name})['ok'])
                 agent.cmd('exec_mode', {'interactive': True})
             result = agent.cmd("continue", {"timeout": 20}, timeout=30)
-            for _ in range(8):
-                if result.get('event') != 'pending_decision':
+            # A cold framework load can reach the script prompt after a timed
+            # wait. Handle either ordering with the same limits as before.
+            decisions, waits = 0, 0
+            while True:
+                if result.get('event') == 'pending_decision' and decisions < 8:
+                    self.assertTrue(result['decision']['symbol'].startswith('OSA'), result)
+                    result = agent.cmd('decide_exec', {'decision': 'allow', 'timeout': 20}, timeout=30)
+                    decisions += 1
+                elif result.get('event') == 'running' and waits < 2:
+                    result = agent.cmd("wait", {"timeout": 20}, timeout=30)
+                    waits += 1
+                else:
                     break
-                self.assertTrue(result['decision']['symbol'].startswith('OSA'), result)
-                result = agent.cmd('decide_exec', {'decision': 'allow', 'timeout': 20}, timeout=30)
-            for _ in range(2):
-                if result.get("event") != "running":
-                    break
-                result = agent.cmd("wait", {"timeout": 20}, timeout=30)
             diagnostics = {}
             if result.get("event") != "exited":
                 if result.get("event") == "running":

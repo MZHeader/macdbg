@@ -13,6 +13,7 @@
       ['anti_timing', 'Timing rules', 'Apply configured timing decisions.']
     ],
     Processes: [
+      ['pause_on_exit','Pause before exit','Stop once per run at a supported exit or abort call. Inspect the caller before continuing.'],
       ['exec_sandbox','Intercept execution','Block intercepted launches and scripts unless prompting is enabled.'],
       ['exec_interactive','Prompt on execution','Choose an outcome for each intercepted execution.'],
       ['fork_identity','Intercept forks','Run the child path in the current process.'],
@@ -27,6 +28,9 @@
   function problems(state) {
     const d = state?.trace_status?.defenses || {};
     const issues = new Set(Object.keys(d.failures || {}));
+    if (d.exit_watch?.hooks?.some(h=>h.state!=='ready' && (h.state!=='pending' || !state.before_initializers))) {
+      issues.add('pause_on_exit');
+    }
     for (const [key,value] of Object.entries(d.coverage || {})) if (value.state !== 'ready') issues.add(key);
     for (const key of ['analysis_cloak','anti_timing','auto_clock']) if (d[key] && d[key+'_safe'] === false) issues.add(key);
     if (d.auto_clock && d.auto_clock_status?.counter_coverage_complete === false) issues.add('auto_clock');
@@ -143,6 +147,17 @@
               reasons.push((clock.counter_armed||0)+'/'+(clock.counter_sites||0)+' counters',...(clock.coverage_notes||[]));
             }
             const coverage=d.coverage?.[key];
+            if(key==='pause_on_exit' && on && !draft) {
+              const watch=d.exit_watch;
+              if(watch.triggered) reasons.push('Already stopped this run');
+              else {
+                reasons.push(watch.resolved+'/'+watch.requested+' symbols resolved');
+                for (const kind of ['pending','partial','disabled','missing']) {
+                  const names=watch.hooks.filter(h=>h.state===kind).map(h=>h.name);
+                  if(names.length)reasons.push(kind+' ('+names.join(', ')+')');
+                }
+              }
+            }
             if(coverage) reasons.push(coverage.state+' · '+coverage.resolved+'/'+coverage.requested+' hooks');
             if(d.hits?.[key]) reasons.push(d.hits[key]+' interventions');
             const error=d.failures?.[key] || d[key+'_error'] || (key==='analysis_cloak' && d.analysis_cloak_safe===false && on ? 'Integrity check failed' : '');

@@ -15,7 +15,9 @@ from .auto_clock import AutomaticClock
 from .script_exec import ScriptExec, OSA_CALLS
 from .self_trap import SelfTrapForwarder
 from .entry_plan import EntryPlan
+from .exit_watch import ExitWatch
 from .trace_log import TraceLog
+from .breakpoints import breakpoint_locations
 from . import launch as launch_config, investigation
 from .state import sha256_of
 from .analysis_memory import MemoryAnalysis
@@ -74,6 +76,7 @@ class Debugger:
         self.self_trap = SelfTrapForwarder(self)
         self.direct_syscall_requested = False
         self.entry_plan = EntryPlan(self)
+        self.exit_watch = ExitWatch(self)
         self.launch_options = launch_config.options()
         self.run = None
         self.parent_run = os.environ.get('MACDBG_PARENT_RUN')
@@ -83,6 +86,7 @@ class Debugger:
         self.restart_warnings = []
         self.analysis_events = TraceLog(self.log_directory, capacity=500, capacity_bytes=2*1024*1024, prefix='events')
         self._recorded_stop = None
+        self.query_stop = None
         self.defense_hits = {}
         self.memory_analysis = MemoryAnalysis(self)
         self.instruction_trace = InstructionTrace(self)
@@ -96,6 +100,8 @@ class Debugger:
         previous = self.run.id if self.run else None
         self.analysis_events.reset()
         self._recorded_stop = None
+        self.query_stop = None
+        self.exit_watch.hit = None
         self.last_scan = {}
         self.run = investigation.Run(self, config, previous)
         if self.state and not self._attached:
@@ -144,7 +150,15 @@ class Debugger:
                 break
             module = frame.GetModule()
             if module.IsValid() and module.GetFileSpec() == executable:
-                context['caller'] = frame.GetPC()
+                # The unwound PC normally points just past the call. Preserve
+                # it and navigate to the preceding instruction only if LLDB
+                # confirms that instruction is an ARM64 call.
+                pc = frame.GetPC()
+                if not 0 < pc < lldb.LLDB_INVALID_ADDRESS:
+                    break
+                context['caller'] = pc
+                if pc >= 4 and self._is_call_at(pc - 4):
+                    context['call_site'] = pc - 4
                 context['caller_module'] = executable.GetFilename()
                 break
         return context
@@ -226,15 +240,43 @@ class Debugger:
         finally:
             self._decision_authorized = False
 
-    def create_target(self, path: str) -> lldb.SBTarget:
+    def _accept_target(self, candidate, before_replace=None, attached=None):
+        """Validate LLDB's selected slice before retiring the current session."""
+        try:
+            arch = (candidate.GetTriple() or '').partition('-')[0]
+            if arch not in ('arm64', 'arm64e', 'aarch64'):
+                raise RuntimeError(
+                    'Unsupported architecture {}. macdbg requires an ARM64 target.'.format(
+                        arch or 'unknown'))
+            if attached is None and not candidate.GetModuleAtIndex(0).GetObjectFileEntryPointAddress().IsValid():
+                raise RuntimeError('Select a Mach-O executable with an entry point.')
+            # CreateTarget changes LLDB's implicit command target. Old breakpoint
+            # cleanup/save commands must still address the outgoing target.
+            if self.target and self.target.IsValid():
+                self.dbg.SetSelectedTarget(self.target)
+            if before_replace:
+                before_replace()
+            self._dispose_target()
+        except Exception:
+            if attached is not None:
+                attached.Detach()
+            self.dbg.DeleteTarget(candidate)
+            if self.target and self.target.IsValid():
+                self.dbg.SetSelectedTarget(self.target)
+            raise
+        self.target = candidate
+        self.dbg.SetSelectedTarget(candidate)
+
+    def create_target(self, path: str, before_replace=None) -> lldb.SBTarget:
         path = os.path.abspath(path)
+        if not os.path.isfile(path) or not os.access(path, os.X_OK):
+            raise RuntimeError('Select an executable file. Check the path and permissions.')
         state = load_for(path)
-        self._dispose_target()
         err = lldb.SBError()
-        self.target = self.dbg.CreateTarget(path, None, None, True, err)
-        if not err.Success() or not self.target.IsValid():
+        candidate = self.dbg.CreateTarget(path, None, None, True, err)
+        if not err.Success() or not candidate.IsValid():
             raise RuntimeError(f"CreateTarget failed: {err.GetCString()}")
-        self.hardware_bp_ids.clear()
+        self._accept_target(candidate, before_replace)
         self.state = state
         self._image_uuid = self.target.GetModuleAtIndex(0).GetUUIDString()
         self.timing.rules = self.state.timing_rules if self.state else []
@@ -250,6 +292,7 @@ class Debugger:
         target-owned defenses off and can opt in again at its own entry stop.
         """
         self.entry_plan.clear()
+        self.exit_watch = ExitWatch(self)
         self._hardware_recovery = self._hardware_recovery_failed = None
         self.instruction_trace.stop('Target changed')
         self.offline_network.disable()
@@ -458,7 +501,14 @@ class Debugger:
             raise RuntimeError('Executable changed on disk. Open it as a new sample.')
         launch_config.options(**self.launch_options)
 
-    def prepare_restart(self, tracer):
+    def prepare_restart(self, tracer, *, at_loader=False, run_id=None):
+        if not isinstance(at_loader, bool):
+            raise ValueError('at_loader must be a boolean')
+        if run_id is not None and (not self.run or self.run.id != run_id):
+            raise ValueError('That run is no longer current.')
+        if at_loader and (not run_id or not self.run.info.get('exited_before_entry')
+                          or self.process.GetState() != lldb.eStateExited):
+            raise ValueError('Restart at loader requires the current early-exit run.')
         self.verify_executable()
         dropped = []
         if self.offline_network.enabled or (self.run and self.run.info.get('simulation_active')):
@@ -470,14 +520,18 @@ class Debugger:
         self.restart_warnings = dropped
         if self.run:
             investigation.checkpoint(self, tracer)
-            self.run.update(self, ended=investigation.now())
+            if 'ended' not in self.run.info:
+                self.run.update(self, ended=investigation.now())
         if self.state.patches:
             self.state.saved_patches = list(self.state.patches)
         if not self.state.save():
             raise RuntimeError('Could not save state before restart')
         tracer.retire_bindings()
+        if at_loader:
+            self.launch_stop = 'loader'
+            self.restart_warnings.append('Review Analysis Setup before continuing from the loader.')
 
-    def launch(self, argv: List[str]) -> lldb.SBProcess:
+    def launch(self, argv: List[str], *, pause_on_exit=None) -> lldb.SBProcess:
         self.verify_executable()
         self._hardware_recovery = self._hardware_recovery_failed = None
         self.offline_network.disable()
@@ -540,7 +594,14 @@ class Debugger:
                 loaded = self.target.GetModuleAtIndex(0)
                 if self._image_uuid and self._image_uuid != loaded.GetUUIDString():
                     raise RuntimeError('Loaded image UUID changed. Open it as a new sample.')
+                if pause_on_exit is None:
+                    pause_on_exit = self.exit_watch.enabled
+                if pause_on_exit:
+                    self.exit_watch.arm()
+                elif self.exit_watch.enabled:
+                    self.exit_watch.configure(False)
                 self.start_run({'cwd': self.launch_options['cwd'], 'inherit': self.launch_options['inherit'],
+                                'pause_on_exit': pause_on_exit,
                                 'environment_names': sorted(item.partition('=')[0] for item in env),
                                 'stop_at': self.launch_stop, 'arguments': list(argv),
                                 'warnings': self.restart_warnings})
@@ -551,6 +612,7 @@ class Debugger:
                 raise
             if self.launch_stop == "entry":
                 self._advance_to_entry_point()
+                self.exit_watch.observe(before_entry=True)
             elif self.process.GetState() == lldb.eStateStopped:
                 self._loader_stop_id = (self.process.GetProcessID(), self.process.GetStopID())
         finally:
@@ -676,18 +738,26 @@ class Debugger:
         finally:
             self.delete_breakpoint(bp_id)
 
-    def attach_pid(self, pid: int) -> lldb.SBProcess:
-        self._dispose_target()
-        self.target = self.dbg.CreateTarget("")
-        if not self.target.IsValid():
+    def attach_pid(self, pid: int, before_replace=None) -> lldb.SBProcess:
+        if not 0 < pid <= 0x7fffffff or pid == os.getpid():
+            raise ValueError('Select a valid process other than the debugger.')
+        if self.process and self.process.IsValid() and self.process.GetProcessID() == pid:
+            raise ValueError('This process is already the current target.')
+        candidate = self.dbg.CreateTarget("")
+        if not candidate.IsValid():
             raise RuntimeError("failed to create empty target for attach")
         err = lldb.SBError()
         info = lldb.SBAttachInfo(pid)
         info.SetWaitForLaunch(False)
-        self.process = self.target.Attach(info, err)
-        if not err.Success() or not self.process or not self.process.IsValid():
+        process = candidate.Attach(info, err)
+        if not err.Success() or not process or not process.IsValid():
+            self.dbg.DeleteTarget(candidate)
+            if self.target and self.target.IsValid():
+                self.dbg.SetSelectedTarget(self.target)
             raise RuntimeError(
                 "attach failed: {}".format(err.GetCString() or "unknown"))
+        self._accept_target(candidate, before_replace, attached=process)
+        self.process = process
         self._attached = True
         try:
             path = str(self.target.GetExecutable())
@@ -745,6 +815,7 @@ class Debugger:
         except Exception:
             pass
         lldb.SBDebugger.Destroy(self.dbg)
+        os.close(self._out_r_fd)
 
     def cont(self) -> None:
         if self.process:
@@ -775,6 +846,12 @@ class Debugger:
             return False, "no process"
         if self.process.GetState() != lldb.eStateStopped:
             return False, "process is running"
+        if not 0 < addr < 1 << 64 or addr % 4:
+            return False, "Choose a 4-byte aligned ARM64 instruction address."
+        region = lldb.SBMemoryRegionInfo()
+        if (self.process.GetMemoryRegionInfo(addr, region).Fail() or not region.IsExecutable()
+                or not region.GetRegionBase() <= addr < region.GetRegionEnd()):
+            return False, "Address is outside executable memory."
         cur = self.pc()
         if cur is not None and addr == cur:
             return False, "already at {:#x}".format(addr)
@@ -1104,10 +1181,9 @@ class Debugger:
                 self._step_cloak_messages.append("[anti-debug] " + message)
 
     def set_pc(self, addr: int) -> Tuple[bool, str]:
-        """Redirect execution: point the program counter at `addr` (x64dbg's
-        'Set New Origin Here'). Does not run; the next step/continue proceeds
-        from there. No verification that `addr` is a valid instruction boundary
-        -- that is the caller's call, same as x64dbg."""
+        """Set the ARM64 program counter without resuming execution."""
+        if not 0 <= addr < 1 << 64 or addr % 4:
+            return False, "Choose a 4-byte aligned ARM64 instruction address."
         if not self.process or self.process.GetState() != lldb.eStateStopped:
             return False, "process is not stopped"
         frame = self.frame()
@@ -1276,6 +1352,8 @@ class Debugger:
             return False, "process not stopped (state={})".format(
                 lldb.SBDebugger.StateAsCString(state))
         orig = self.read_memory(addr, len(data))
+        if track and (not data or len(orig) != len(data)):
+            return False, "Could not read all original bytes. Memory edit refused."
         err = lldb.SBError()
         n = self.process.WriteMemory(addr, data, err)
         if not err.Success():
@@ -1362,9 +1440,7 @@ class Debugger:
             if not err.Success():
                 break
             if not info.IsReadable():
-                if len(out) == 0:
-                    addr = info.GetRegionEnd()
-                    continue
+                # Skipping a gap would label later bytes with the wrong base.
                 break
             region_end = info.GetRegionEnd()
             chunk_size = min(want, region_end - addr)
@@ -2529,7 +2605,8 @@ class Debugger:
         if not self.process or not self.process.IsValid():
             return False
         sel = self.process.GetSelectedThread()
-        if sel and sel.IsValid() and sel.GetStopReason() == lldb.eStopReasonBreakpoint:
+        if (sel and sel.IsValid() and sel.GetStopReason() == lldb.eStopReasonBreakpoint
+                and next(breakpoint_locations(sel), None)):
             return False
         best = None
         for i in range(self.process.GetNumThreads()):
@@ -2537,7 +2614,7 @@ class Debugger:
             if not th.IsValid():
                 continue
             reason = th.GetStopReason()
-            if reason == lldb.eStopReasonBreakpoint:
+            if reason == lldb.eStopReasonBreakpoint and next(breakpoint_locations(th), None):
                 best = th
                 break
             if best is None and reason not in (
@@ -2582,7 +2659,7 @@ class Debugger:
         from .scanning import live_strings
         return live_strings(self, min_len, budget_bytes, cancelled, encoding, address, size)
 
-    def extract_strings(self, min_len: int = 5) -> List[Tuple[int, str]]:
+    def extract_strings(self, min_len: int = 5, limit: Optional[int] = None) -> List[Tuple[int, str]]:
         """Extract null-terminated strings from the executable's string sections.
         Returns (load_address, string)."""
         if not self.target or not self.target.IsValid():
@@ -2599,13 +2676,15 @@ class Debugger:
         out: List[Tuple[int, str]] = []
         for s in range(exec_mod.GetNumSections()):
             sec = exec_mod.GetSectionAtIndex(s)
-            self._collect_strings_in(sec, min_len, out)
+            self._collect_strings_in(sec, min_len, out, limit)
         return out
 
-    def _collect_strings_in(self, sec, min_len: int, out) -> None:
+    def _collect_strings_in(self, sec, min_len: int, out, limit=None) -> None:
+        if limit is not None and len(out) >= limit:
+            return
         if sec.GetNumSubSections() > 0:
             for i in range(sec.GetNumSubSections()):
-                self._collect_strings_in(sec.GetSubSectionAtIndex(i), min_len, out)
+                self._collect_strings_in(sec.GetSubSectionAtIndex(i), min_len, out, limit)
             return
         name = sec.GetName() or ""
         if name not in self._STRING_SECTIONS:
@@ -2618,19 +2697,14 @@ class Debugger:
         if not err.Success() or not data:
             return
         raw = bytes(data)
-        start = 0
-        for i, b in enumerate(raw):
-            if b == 0:
-                span = raw[start:i]
-                if len(span) >= min_len:
-                    try:
-                        s = span.decode("ascii")
-                    except UnicodeDecodeError:
-                        start = i + 1
-                        continue
-                    if all(32 <= ord(c) < 127 or c in "\t\n\r" for c in s):
-                        out.append((load + start, s))
-                start = i + 1
+        for match in re.finditer(rb'[^\0]+', raw):
+            if match.end() == len(raw) or match.end() - match.start() < min_len:
+                continue
+            span = match.group()
+            if span.isascii() and all(32 <= c < 127 or c in b"\t\n\r" for c in span):
+                out.append((load + match.start(), span.decode("ascii")))
+                if limit is not None and len(out) >= limit:
+                    return
 
     def handle_command(self, cmd: str) -> Tuple[bool, str, str]:
         try:
@@ -2641,12 +2715,13 @@ class Debugger:
         self.ci.HandleCommand(cmd, ret, False)
         return (ret.Succeeded(), ret.GetOutput() or "", ret.GetError() or "")
 
-    def backtrace(self) -> List[Tuple[int, int, str, str]]:
+    def backtrace(self, limit=None) -> List[Tuple[int, int, str, str]]:
         out: List[Tuple[int, int, str, str]] = []
         thread = self._thread()
         if not thread:
             return out
-        for i in range(thread.GetNumFrames()):
+        count = thread.GetNumFrames()
+        for i in range(count if limit is None else min(count, limit)):
             f = thread.GetFrameAtIndex(i)
             if not f.IsValid():
                 break

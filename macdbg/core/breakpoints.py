@@ -4,6 +4,35 @@ import re
 import subprocess
 
 
+def hook_status(bp, name):
+    """Report installed sites separately from LLDB's logical locations."""
+    if not bp.IsValid():
+        return dict(name=name, state='missing', locations=0, resolved=0)
+    total = bp.GetNumLocations()
+    resolved = bp.GetNumResolvedLocations() if bp.IsEnabled() else 0
+    if not bp.IsEnabled() or (total and not resolved and not any(
+            bp.GetLocationAtIndex(i).IsEnabled() for i in range(total))):
+        state = 'disabled'
+    elif not resolved:
+        state = 'pending'
+    else:
+        state = 'ready' if resolved == total else 'partial'
+    return dict(name=name, state=state, locations=total, resolved=resolved)
+
+
+def breakpoint_locations(thread):
+    """Yield public breakpoint and location IDs from an LLDB breakpoint stop.
+
+    Stop data is unsigned 64-bit, but FindBreakpointByID takes a signed 32-bit
+    ID. LLDB's private loader breakpoints can appear as large unsigned values.
+    """
+    count = thread.GetStopReasonDataCount()
+    for index in range(0, count, 2):
+        bid = thread.GetStopReasonDataAtIndex(index)
+        if 0 < bid <= 0x7fffffff:
+            yield bid, thread.GetStopReasonDataAtIndex(index + 1) if index + 1 < count else 0
+
+
 def restore_breakpoint(debugger, stored):
     """Use LLDB's logical resolver, retaining pending/multiple/module locations."""
     import json

@@ -63,6 +63,9 @@ class WorkflowTests(unittest.TestCase):
             engine.command("cont", {})
             prompt = self.until(events, lambda e: e.get("t") == "prompt")
             self.assertEqual(prompt["name"], "system")
+            context = engine._decision_context
+            self.assertEqual(prompt["caller"], context["caller"] - 4)
+            self.assertTrue(engine._run_sync(engine.dbg._is_call_at, prompt["caller"]))
             pc = engine._run_sync(engine.dbg.pc)
             for command, args in (("cont", {}), ("step_in", {}), ("step_over", {}),
                                   ("step_out", {}), ("run_to", {"addr": pc + 4}),
@@ -103,8 +106,123 @@ class WorkflowTests(unittest.TestCase):
             engine.command("cont", {})
             exited = self.until(events, lambda e: e.get("process_state") == "exited")
             self.assertEqual(exited["exit_code"], 0)
+            self.assertFalse(exited["exited_before_entry"])
             self.assertTrue(exited["can_restart"])
             self.assertFalse(exited["running"])
+            self.assertEqual(exited["target"], str(FIXTURE))
+            self.assertTrue(exited["triple"].startswith("arm64"))
+            for key in ("threads", "backtrace", "registers", "disasm"):
+                self.assertEqual(exited[key], [])
+
+    def test_restart_publishes_early_exit_and_uses_new_run_for_loader_retry(self):
+        with self.gui() as (engine, events):
+            result = engine.command('open_target', {
+                'path': str(FIXTURE), 'environment':'MACDBG_TEST_EARLY_EXIT=1'})
+            self.assertTrue(result['ok'], result)
+            first = self.until(events, lambda e: e.get('exited_before_entry'))
+            engine.command('restart', {})
+            second = self.until(events, lambda e: e.get('exited_before_entry')
+                                and e['run_id'] != first['run_id'])
+            self.assertEqual(second['exit_code'], 23)
+            self.assertNotEqual(first['process_id'], second['process_id'])
+            rows = [r for r in second['analysis_events']['hits'] if 'exit_code' in r]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]['pid'], second['process_id'])
+            self.assertEqual(rows[0]['exit_code'], 23)
+            self.sync(engine, 'restart', {'at_loader':True, 'run_id':first['run_id']})
+            self.assertEqual(engine.dbg.run.id, second['run_id'])
+            engine.command('restart', {'at_loader':True, 'run_id':second['run_id']})
+            loader = self.until(events, lambda e: e.get('before_initializers'))
+            self.assertNotEqual(loader['run_id'], second['run_id'])
+            self.assertEqual(loader['process_state'], 'stopped')
+
+    def test_rejected_target_preserves_active_process_and_launch_settings(self):
+        intel = self.directory / "intel"
+        source = self.directory / "empty.c"
+        source.write_text("int main(void) { return 0; }\n")
+        subprocess.run(["clang", "-arch", "x86_64", str(source), "-o", str(intel)], check=True)
+        malformed = self.directory / "malformed"
+        malformed.write_text("invalid executable\n")
+        malformed.chmod(0o700)
+        with self.gui() as (engine, events):
+            before = engine._run_sync(engine._build_state)
+            for path, message in ((intel, "x86_64"), (malformed, "CreateTarget"),
+                                  (FIXTURE_DIR / "SysctlHost.dylib", "entry point")):
+                result = engine.command("open_target", {"path": str(path), "stop_at": "loader",
+                                                        "environment": "NEW_SETTING=yes"})
+                self.assertFalse(result["ok"], result)
+                self.assertIn(message, result["error"])
+            self.assertFalse(engine.command("attach", {"pid": 0x7fffffff})["ok"])
+            after = engine._run_sync(engine._build_state)
+            for key in ("target", "process_id", "stop_id", "pc", "run_id"):
+                self.assertEqual(before[key], after[key], key)
+            self.assertEqual(engine.dbg.launch_stop, "entry")
+            self.assertEqual(engine.dbg.launch_options["environment"], {})
+            self.assertEqual(engine._run_sync(engine.dbg.dbg.GetNumTargets), 1)
+            engine.command("cont", {})
+            self.until(events, lambda e: e.get("process_state") == "exited")
+
+    def test_startup_error_is_replayed_and_recents_failure_does_not_skip_setup(self):
+        engine = Engine(str(self.directory / "missing"), [])
+        engine.start()
+        self.addCleanup(engine.shutdown)
+        engine._run_sync(lambda: None)
+        events = engine.subscribe()
+        state = self.until(events, lambda e: e.get("t") == "state")
+        self.assertIn("executable", state["startup_error"])
+        self.assertFalse(state["can_restart"])
+        with patch.object(engine.workspace.preferences, "remember", side_effect=OSError("read only")):
+            result = engine.command("open_target", {
+                "path": str(FIXTURE), "args": ["exec"], "setup": ["exec_sandbox", "exec_interactive"]})
+        self.assertTrue(result["ok"], result)
+        restored = engine._run_sync(engine._build_state)
+        self.assertIsNone(restored["startup_error"])
+        engine.command("cont", {})
+        prompt = self.until(events, lambda e: e.get("t") == "prompt")
+        self.assertEqual(prompt["name"], "system")
+        engine.command("decide_exec", {"decision": "block", "token": prompt["token"]})
+        self.assertEqual(self.until(events, lambda e: e.get("process_state") == "exited")["exit_code"], 255)
+
+    def test_late_exit_does_not_finalize_replacement_run(self):
+        from macdbg.core.events import StopEvent
+        with self.gui() as (engine, events):
+            old = engine._run_sync(engine._build_state)
+            opened = engine.command("open_target", {"path": str(FIXTURE)})
+            self.assertTrue(opened["ok"], opened)
+            for pid in (0, old["process_id"]):
+                engine._run_sync(engine._on_stop_event, StopEvent(lldb.eStateExited, "exited", pid))
+            self.assertNotEqual(engine.dbg.run.id, old["run_id"])
+            self.assertNotIn("process exited", (engine.dbg.run.directory / "console.log").read_text())
+            engine.command("cont", {})
+            self.until(events, lambda e: e.get("process_state") == "exited")
+
+    def test_agent_refuses_intel_and_selects_arm64_from_universal(self):
+        source = self.directory / "empty.c"
+        source.write_text("int main(void) { return 0; }\n")
+        intel, universal = self.directory / "intel", self.directory / "universal"
+        subprocess.run(["clang", "-arch", "x86_64", str(source), "-o", str(intel)], check=True)
+        subprocess.run(["lipo", "-create", str(intel), str(FIXTURE), "-output", str(universal)], check=True)
+        with self.assertRaisesRegex(AssertionError, "x86_64"):
+            with AgentProcess(intel, "io", env=self.env):
+                self.fail("an unsupported target reached the entry stop")
+        with AgentProcess(universal, "io", env=self.env) as agent:
+            self.assertEqual(agent.boot["boot"]["event"], "stop")
+            self.assertIn("WORKFLOW_COMPLETE", agent.continue_to_exit()["console"])
+
+    def test_timed_resume_requires_wait_and_interrupt_delivers_a_real_stop(self):
+        with AgentProcess(FIXTURE, "wait", env=self.env) as agent:
+            result = agent.cmd("continue", {"timeout": 0}, timeout=5)
+            self.assertEqual(result.get("event"), "running", result)
+            status = agent.cmd("status")
+            self.assertTrue(status["awaiting_event"])
+            self.assertIsNone(status["pc"])
+            self.assertIn("wait", agent.cmd("step_in")["error"])
+            self.assertTrue(agent.cmd("interrupt")["ok"])
+            stopped = agent.cmd("wait", {"timeout": 5})
+            self.assertEqual(stopped.get("event"), "stop", stopped)
+            status = agent.cmd("status")
+            self.assertFalse(status["awaiting_event"])
+            self.assertEqual(status["pc"], stopped["stop"]["pc"])
 
     def test_navigation_resolves_symbols_and_register_offsets_without_executing(self):
         with self.gui() as (engine, events):
@@ -120,6 +238,36 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(engine._run_sync(engine.dbg.pc), pc)
             for expression in ("-1", "0x10000000000000000"):
                 self.assertFalse(engine.command("resolve_address", {"expression": expression})["ok"])
+
+    def test_disassembly_stays_aligned_and_includes_the_requested_instruction(self):
+        with AgentProcess(FIXTURE, "io", env=self.env) as agent:
+            pc = agent.boot["boot"]["stop"]["pc"]
+            for count in (1, 3, 11, 4096):
+                result = agent.cmd("disasm", {"addr": hex(pc), "count": count})
+                self.assertTrue(result["ok"], result)
+                rows = result["instructions"]
+                self.assertLessEqual(len(rows), count)
+                self.assertEqual([row["addr"] for row in rows if row["is_pc"]], [pc])
+                self.assertTrue(all(row["addr"] % 4 == 0 for row in rows))
+            for args in ({"addr": pc+1}, {"count": 0}, {"count": 2**32}):
+                self.assertFalse(agent.cmd("disasm", args)["ok"])
+
+    def test_strings_are_delivered_once_and_replayed_on_reconnect(self):
+        with self.gui() as (engine, events):
+            initial = self.until(events, lambda e: e.get("t") == "strings_snapshot" and e["rows"])
+            self.assertTrue(any("WORKFLOW_COMPLETE" in r[3] for r in initial["rows"]))
+            state = engine._run_sync(engine._build_state)
+            self.assertNotIn("strings", state)
+            self.assertEqual(initial["run_id"], state["run_id"])
+            replay = engine.subscribe()
+            try:
+                self.assertEqual(self.until(replay, lambda e: e.get("t") == "strings_snapshot"), initial)
+            finally:
+                engine.unsubscribe(replay)
+            engine.command("restart", {})
+            next_run = self.until(events, lambda e: e.get("t") == "strings_snapshot"
+                                  and e["run_id"] != initial["run_id"])
+            self.assertEqual(next_run["rows"], initial["rows"])
 
     def test_trace_and_console_are_replayed_to_a_late_subscriber(self):
         with self.gui() as (engine, events):
@@ -139,6 +287,37 @@ class WorkflowTests(unittest.TestCase):
                 self.assertIn("WORKFLOW_COMPLETE", text)
             finally:
                 engine.unsubscribe(replay)
+
+    def test_coalesced_output_is_drained_before_exit(self):
+        expected = "A" * 131072 + "END-OF-FIXTURE"
+        with AgentProcess(FIXTURE, "output", env=self.env) as agent:
+            result = agent.continue_to_exit()
+            self.assertEqual(result.get("event"), "exited")
+            self.assertEqual(result["console"].count(expected), 1)
+        with self.gui("output") as (engine, events):
+            engine.command("cont", {})
+            self.until(events, lambda e: e.get("process_state") == "exited")
+            log = (engine.dbg.run.directory / "console.log").read_text()
+            self.assertEqual(log.count(expected), 1)
+            self.assertLess(log.index("END-OF-FIXTURE"), log.index("process exited"))
+            text = "".join(row["text"] for row in engine._console_history)
+            self.assertEqual(text.count(expected), 1)
+
+    def test_environment_trace_records_query_names_without_variable_values(self):
+        env = {**self.env, "MACDBG_FIXTURE_KEY": "test-value-not-for-the-trace"}
+        with AgentProcess(FIXTURE, "queries", env=env) as agent:
+            enabled = agent.cmd("tracer_enable", {"preset": "environment"})
+            self.assertTrue(enabled["ok"], enabled)
+            result = agent.continue_to_exit()
+            self.assertEqual(result.get("event"), "exited", result)
+            self.assertIn("QUERIES_COMPLETE", result["console"])
+            rows = agent.cmd("trace_hits")["hits"]
+            calls = {row["call"] for row in rows}
+            self.assertIn('getenv("MACDBG_FIXTURE_KEY")', calls)
+            self.assertIn('sysctlbyname("kern.ostype")', calls)
+            self.assertIn("uname(…)", calls)
+            self.assertIn("getppid()", calls)
+            self.assertNotIn(env["MACDBG_FIXTURE_KEY"], json.dumps(rows))
 
     def test_memory_scan_cancellation_leaves_target_stopped(self):
         with self.gui() as (engine, events):

@@ -206,8 +206,10 @@ class AnalysisCloakIntegrationTests(unittest.TestCase):
                 engine._t_analysis_cloak()
                 engine._t_all_anti()
                 disabled = agent.cmd("status")["defenses"]
+                # Removing a preset restores independently enabled settings.
+                self.assertEqual(disabled["direct_syscall"], preenabled, disabled)
                 for name in (
-                    "analysis_cloak", "anti_ptrace", "direct_syscall",
+                    "analysis_cloak", "anti_ptrace",
                     "anti_mach_ports", "anti_sysctl", "anti_csops",
                     "anti_parent", "anti_sigtrap",
                 ):

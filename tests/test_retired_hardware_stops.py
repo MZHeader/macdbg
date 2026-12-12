@@ -3,11 +3,50 @@ from unittest.mock import MagicMock, Mock
 
 import lldb
 
+from macdbg.core.debugger import Debugger
+from macdbg.core.session_controller import breakpoint_ids, describe_stop
 from macdbg.core.breakpoints import (
     consume_hardware_debugger_duplicate, remember_hardware_return,
     remember_continue_positions,
     recover_owned_hardware_stop,
 )
+
+
+class LoaderStopTests(unittest.TestCase):
+    def thread(self, tid, *data):
+        thread = Mock()
+        thread.GetThreadID.return_value = tid
+        thread.GetStopReason.return_value = lldb.eStopReasonBreakpoint
+        thread.GetStopReasonDataCount.return_value = len(data)
+        thread.GetStopReasonDataAtIndex.side_effect = data.__getitem__
+        thread.GetStopDescription.return_value = 'shared-library-event'
+        thread.GetFrameAtIndex.return_value.GetFunctionName.return_value = 'lldb_image_notifier'
+        return thread
+
+    def test_loader_breakpoint_is_visible_without_overflowing_the_signed_lookup(self):
+        dbg = Mock()
+        dbg.pc.return_value = 0x1000
+        loader = self.thread(1, 2**64 - 2, 1)
+        dbg.process.GetSelectedThread.return_value = loader
+        stop = describe_stop(dbg)
+        self.assertIn('shared-library-event', stop['text'])
+        dbg.target.FindBreakpointByID.assert_not_called()
+        mixed = self.thread(2, 2**32 - 1, 1, 7, 4)
+        dbg.process.GetSelectedThread.return_value = mixed
+        dbg.target.FindBreakpointByID.return_value.GetCondition.return_value = None
+        self.assertEqual(breakpoint_ids(mixed), [7])
+        self.assertEqual(describe_stop(dbg)['loc_id'], 4)
+        dbg.target.FindBreakpointByID.assert_called_once_with(7)
+
+    def test_concurrent_breakpoint_takes_precedence_over_loader_notification(self):
+        dbg = Mock()
+        loader = self.thread(1, 2**64 - 2, 1)
+        worker = self.thread(2, 10, 1)
+        dbg.process.GetSelectedThread.return_value = loader
+        dbg.process.GetNumThreads.return_value = 2
+        dbg.process.GetThreadAtIndex.side_effect = [loader, worker]
+        Debugger.select_stopped_thread(dbg)
+        dbg.process.SetSelectedThreadByID.assert_called_once_with(2)
 
 
 class RetiredHardwareStopTests(unittest.TestCase):

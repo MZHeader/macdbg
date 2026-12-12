@@ -1,15 +1,6 @@
 from __future__ import annotations
 
-"""Headless driver for macdbg.core.Debugger, built for a non-interactive
-(Claude-facing) caller instead of the Textual UI in macdbg/ui/app.py.
-
-macdbg.core.debugger.Debugger exposes lldb mechanisms (launch/attach, step,
-breakpoints, memory, anti-debug toggles) but does not run an event loop or
-decide what a stop *means* -- that orchestration lives in WrapperApp. This
-module ports the relevant pieces of that orchestration (stop dispatch, fork
-shield handshake, anti-debug auto-continue, tracer auto-continue, hidden
-breakpoint accounting) so a single-threaded, request/response caller can
-drive the debugger the same way the TUI does, one command at a time.
+"""Headless JSON driver for macdbg.core.Debugger.
 
 Every public `cmd_*` method returns a plain JSON-serializable dict.  Methods
 that resume execution (continue/step/restart/decide_*) block until the
@@ -17,6 +8,7 @@ process reaches a genuine stop, exits, or hits an interactive fork/exec
 decision point -- see `_pump`.
 """
 
+import math
 import os
 import time
 from typing import Callable, Dict, List, Optional
@@ -29,8 +21,10 @@ except ImportError as e:
     ) from e
 
 from ..core import investigation
+from ..core.session_controller import breakpoint_ids
 from ..core.debugger import Debugger
 from ..core.disasm import disasm_around
+from ..core.events import process_output
 from ..core.registers import collect as collect_regs
 from ..core.tracer import Tracer
 from ..core.trace_log import TraceLog
@@ -93,6 +87,7 @@ class AgentSession:
         self.program = program
         self.program_args = program_args or []
         self.attach_pid = attach_pid
+        self.pause_on_exit = False
         self.dbg = Debugger()
         self.dbg.launch_stop = stop_at
         self.tracer = Tracer()
@@ -104,6 +99,7 @@ class AgentSession:
         self._pending: Optional[dict] = None
         self.dbg.pending_decision = lambda: self._pending and self._pending["kind"]
         self._last_handled_stop = None
+        self._awaiting_event = False
 
     # -- lifecycle -----------------------------------------------------
 
@@ -111,25 +107,19 @@ class AgentSession:
         try:
             if self.attach_pid:
                 self.dbg.attach_pid(self.attach_pid)
+                if self.pause_on_exit:
+                    self.dbg.exit_watch.configure(True)
                 self._log("attached to pid {}".format(self.attach_pid))
             elif self.program:
                 self.dbg.create_target(self.program)
-                # Restoring breakpoints by address before the process/image
-                # is actually loaded (matching the TUI's own on_mount order:
-                # macdbg/ui/app.py:222-224) creates them against a target
-                # that has no live process yet -- core BreakpointCreateByAddress
-                # then leaves them permanently "unresolved" and they never
-                # fire, even after launch. launch() itself already advances
-                # to and stops at the real entry point before returning, so
-                # nothing the restored breakpoints could catch has run yet --
-                # restoring after launch is equally safe and actually works.
-                self.dbg.launch(list(self.program_args))
+                # Restore address breakpoints after LLDB has loaded the image.
+                self.dbg.launch(list(self.program_args), pause_on_exit=self.pause_on_exit)
                 restored = self.dbg.restore_stored_breakpoints()
-                self._log("launched {}".format(self.program))
+                self._log("launched {}\n".format(self.program))
                 if self.dbg.state:
                     self._log(
                         "[state] loaded sha={}... ({} bp(s), {} comment(s), "
-                        "{} bookmark(s), {} patch(es), {} watch(es))".format(
+                        "{} bookmark(s), {} patch(es), {} watch(es))\n".format(
                             self.dbg.state.sha256[:12], restored,
                             self.dbg.state.note_count('comment'),
                             self.dbg.state.note_count('bookmark'),
@@ -141,18 +131,26 @@ class AgentSession:
                 self._log("no target loaded")
         except Exception as e:
             return {"ok": False, "error": str(e), "console": self._drain_console()}
+        return self._launch_result()
+
+    def _launch_result(self):
+        """Synchronous launch can produce output without a later LLDB event."""
         self._drain_lldb_pipe()
-        result: dict = {"ok": True, "console": self._drain_console()}
+        result = {"ok": True}
         p = self.dbg.process
         if p and p.IsValid():
             st = p.GetState()
+            if not self.attach_pid:
+                for output in process_output(p, final=st == lldb.eStateExited):
+                    self._log(output.text, error=output.is_error, stream=True)
             if st == lldb.eStateStopped:
                 self.dbg.select_stopped_thread()
                 result["event"] = "stop"
                 result["stop"] = self._describe_stop()
             elif st == lldb.eStateExited:
                 result["event"] = "exited"
-                result["exit"] = self._describe_exit()
+                result["exit"] = investigation.record_exit(self.dbg, self.tracer, during_launch=True)
+        result["console"] = self._drain_console()
         return result
 
     def shutdown(self, save: bool = True) -> dict:
@@ -177,6 +175,8 @@ class AgentSession:
     def dispatch(self, cmd: str, args: dict, poll_cb: Optional[Callable[[], None]] = None) -> dict:
         args = args or {}
         try:
+            if getattr(self, '_awaiting_event', False) and cmd in _RESUME_COMMANDS and cmd != 'wait':
+                return {"ok": False, "error": "A resume is outstanding. Use wait or interrupt, then wait."}
             if cmd == 'instruction_trace_run':
                 self.dbg.require_decision_resolved()
                 self.dbg.instruction_trace.begin_run(args.get('count', 1000), args.get('seconds', 30), args.get('until'))
@@ -209,6 +209,17 @@ class AgentSession:
 
     def _dispatch_resume(self, cmd: str, args: dict, poll_cb) -> dict:
         timeout = args.get("timeout")
+        if self._pending is not None and cmd not in ("decide_fork", "decide_exec"):
+            kind = self._pending["kind"]
+            return {"ok": False, "error":
+                    "a {} decision is pending on bp #{}; call decide_{} first "
+                    "(or inspect it via 'status')".format(kind, self._pending["bp_id"], kind)}
+        # A timed-out resume can leave LLDB's public state at the last internal
+        # stop until we consume its next event. Waiting issues no resume. Reading
+        # target memory here can turn a running process into a false integrity
+        # failure. Actual resumes still validate at the stop.
+        if cmd == "wait":
+            return self._pump(max_wait=timeout, poll_cb=poll_cb)
         self.dbg.auto_clock.require_ready()
         self.dbg.timing.require_ready()
         cloak_ok, cloak_error = self.dbg.analysis_cloak.validate_resume()
@@ -218,15 +229,6 @@ class AgentSession:
             self.tracer.hardware_bp_ids)
         if not cloak_ok:
             return {"ok": False, "error": cloak_error}
-        if self._pending is not None and cmd not in ("decide_fork", "decide_exec"):
-            # A resume issued while a fork/exec decision is pending would
-            # otherwise just call dbg.cont()/step_*() directly, letting the
-            # intercepted call through unshielded and leaving self._pending
-            # stale once the process moves on.
-            return {"ok": False, "error":
-                     "a {} decision is pending on bp #{}; call decide_{} first "
-                     "(or inspect it via 'status')".format(
-                         self._pending["kind"], self._pending["bp_id"], self._pending["kind"])}
         if cmd == "continue_to_entry":
             return self._pump(resume=self.dbg.continue_to_entry, max_wait=timeout, poll_cb=poll_cb)
         if cmd == "continue":
@@ -241,8 +243,6 @@ class AgentSession:
             return self._pump(resume=self.dbg.step_in_source, max_wait=timeout, poll_cb=poll_cb)
         if cmd == "step_over_source":
             return self._pump(resume=self.dbg.step_over_source, max_wait=timeout, poll_cb=poll_cb)
-        if cmd == "wait":
-            return self._pump(resume=None, max_wait=timeout, poll_cb=poll_cb)
         if cmd == "decide_fork":
             return self._decide_fork(args.get("decision", "parent"), timeout, poll_cb)
         if cmd == "decide_exec":
@@ -254,7 +254,7 @@ class AgentSession:
         if cmd in ANALYSIS_COMMANDS:
             return {'ok':True, **analysis_command(self.dbg,self.tracer,cmd,args)}
         if cmd == "clock_status":
-            return {"ok": True, **self.dbg.auto_clock.status()}
+            return {"ok": True, **self.dbg.auto_clock.status(validate=not self._awaiting_event)}
         if cmd == "timing_rule_add":
             return {"ok": True, "rule": self.dbg.timing.add(
                 {key: value for key, value in args.items() if key != "timeout"})}
@@ -262,11 +262,11 @@ class AgentSession:
             self.dbg.timing.remove(args["name"])
             return {"ok": True}
         if cmd == "timing_rules":
-            return {"ok": True, **self.dbg.timing.status()}
+            return {"ok": True, **self.dbg.timing.status(validate=not self._awaiting_event)}
         if cmd == "status":
             return self.cmd_status()
         if cmd == "restart":
-            return self.cmd_restart()
+            return self.cmd_restart(at_loader=args.get("at_loader", False), run_id=args.get("run_id"))
         if cmd == "interrupt":
             self.dbg.instruction_trace.run = None
             self.dbg.interrupt()
@@ -368,7 +368,13 @@ class AgentSession:
         if cmd == "write_memory":
             data = bytes.fromhex(args["hex"])
             address = _int_arg(args["addr"])
+            if not self._process_stopped() or self._awaiting_event:
+                raise SessionError("Pause the target and wait for the stop before editing memory.")
+            if not data or address < 0 or address + len(data) > 1 << 64:
+                raise ValueError("Choose a non-empty 64-bit memory range.")
             before = self.dbg.read_memory(address, len(data))
+            if len(before) != len(data):
+                raise SessionError("Could not read all original bytes. Memory edit refused.")
             ok, msg = self.dbg.write_memory(address, data)
             if ok:
                 self.dbg.record_event('EDIT', 'Debugger memory edit', address=hex(address),
@@ -420,8 +426,9 @@ class AgentSession:
             return self.cmd_dump_exec()
         if cmd == "tracer_enable":
             was_enabled = self.tracer.enabled
-            if not was_enabled and any(key in args for key in ('hooks','preset','hardware','returns','bindings')):
+            if not was_enabled and any(key in args for key in ('hooks','preset','hardware','returns','bindings','pause_on_query')):
                 self.tracer.configure(hooks=args.get("hooks"), preset=args.get("preset"),
+                    pause_on_query=args.get("pause_on_query", False),
                     hardware=args.get("hardware", False), returns=args.get("returns", False), bindings=args.get('bindings'))
             total, resolved = self.tracer.enable(self.dbg.target, ci=self.dbg.ci)
             return {"ok": True, "total": total, "resolved": resolved, "already_enabled": was_enabled}
@@ -537,16 +544,22 @@ class AgentSession:
 
     # -- read-only introspection ------------------------------------------
 
-    def cmd_status(self) -> dict:
+    def cmd_status(self, *, busy=False) -> dict:
         d = self.dbg
         p = d.process
+        busy = busy or self._awaiting_event
         state = lldb.SBDebugger.StateAsCString(p.GetState()) if p and p.IsValid() else "none"
+        finished = d.run.info if d.run and not busy and state == 'exited' else {}
         cloak = d.analysis_cloak.status()
-        timing = d.timing.status()
-        automatic = d.auto_clock.status()
-        safe, error = d.analysis_cloak.validate_resume()
-        if safe:
-            safe, error = d.analysis_cloak.validate_integrity(self.tracer.hardware_bp_ids)
+        # During a resume the next event, not GetState(), determines whether
+        # the frame can be inspected. A status poll must never validate memory.
+        timing = d.timing.status(validate=not busy)
+        automatic = d.auto_clock.status(validate=not busy)
+        safe, error = False, None
+        if not busy:
+            safe, error = d.analysis_cloak.validate_resume()
+            if safe:
+                safe, error = d.analysis_cloak.validate_integrity(self.tracer.hardware_bp_ids)
         return {
             "ok": True,
             "run_id": d.run.id if d.run else None,
@@ -556,12 +569,16 @@ class AgentSession:
             "simulation": d.offline_network.enabled,
             "program": self.program,
             "attach_pid": self.attach_pid,
-            "process_state": state,
+            "process_state": "running" if busy else state,
+            "exit_code": finished.get('exit_code'),
+            "exited_before_entry": finished.get('exited_before_entry', False),
+            "awaiting_event": busy,
             "instruction_trace": d.instruction_trace.status(),
             "stop_at": d.launch_stop,
-            "before_initializers": d.is_stopped_before_initializers(),
-            "pc": self.dbg.pc(),
+            "before_initializers": not busy and d.is_stopped_before_initializers(),
+            "pc": None if busy else self.dbg.pc(),
             "pending_decision": self._pending,
+            "exit_watch": d.exit_watch.status(),
             "tracer_enabled": self.tracer.enabled,
             "queued_defenses": sorted(d.entry_plan.queued),
             "identity_profile": dict(d.analysis_cloak.identity_profile),
@@ -624,94 +641,16 @@ class AgentSession:
     def cmd_disasm(self, addr: Optional[int], count: int) -> dict:
         if not self.dbg.target:
             return {"ok": False, "error": "no target"}
-        # count<=0 rounds/clamps to nonsense (a negative even count still
-        # passes a negative uint32 straight into the SWIG binding and blows
-        # up with a raw C++ TypeError) -- clamp to a sane minimum first.
-        count = max(1, int(count))
-        count = count + (count % 2)
-        explicit = addr is not None
-        # dbg.pc() is None/0 once the process has exited; disasm_around
-        # short-circuits to [] whenever its `pc` arg is 0, which wrongly
-        # empties out a request for a perfectly valid explicit address (the
-        # static __text section is still there even with no live process).
-        # Fall back to the requested center for the pc arg in that case --
-        # it only affects which row gets marked is_pc.
+        if not 1 <= count <= 4096:
+            return {"ok": False, "error": "Choose 1 to 4096 instructions."}
         pc = self.dbg.pc() or 0
-        center = int(addr) if explicit else pc
-        if pc == 0 and explicit:
-            pc = center
-        # disasm_around windows its read as [center - count*2, center + count*2)
-        # -- a byte-count heuristic, not an instruction-aligned one. Two
-        # consequences for a headless, non-visual caller (the TUI's DisasmPane
-        # gets away with this because a human scrolls past the noise):
-        #  1. On fixed-width ISAs (arm64: 4 bytes/insn) an odd `count` makes
-        #     count*2 not a multiple of 4, so the window starts mid-instruction
-        #     and every row decodes as garbage.
-        #  2. On variable-length ISAs (x86_64) walking past the end of a small
-        #     function into embedded data (string constants, padding) desyncs
-        #     the decoder for the rest of the window, with no resync point.
-        # Fix: round the window to an even instruction count (fixes #1), and
-        # clamp/filter to the enclosing function or symbol's real address
-        # range when it can be resolved (fixes #2), falling back to the
-        # __text section bounds when no function/symbol covers `center`.
-        bounds = self._function_bounds(center) or self._text_bounds()
-        if bounds is not None:
-            lo, hi = bounds
-            if explicit and (center < lo or center >= hi):
-                # An address explicitly outside the resolved range is a bad
-                # request, not "please show me the nearest valid spot" --
-                # silently relocating it there (the old behavior, and for a
-                # while only applied below the range, not above) hides the
-                # mistake and can return real-looking instructions from the
-                # wrong address entirely.
-                return {"ok": False, "error":
-                         "address {:#x} is outside its resolved range [{:#x}, {:#x})".format(
-                             center, lo, hi)}
-        raw_center = center
-
-        def _clamp(cnt: int) -> int:
-            if bounds is None:
-                result = raw_center
-            else:
-                lo, hi = bounds
-                min_c, max_c = lo + cnt * 2, hi - cnt * 2
-                if max_c < min_c:
-                    result = (lo + hi) // 2  # window doesn't fit -- center it
-                else:
-                    result = max(min_c, min(raw_center, max_c))
-            # arm64 instructions are fixed 4-byte width; an unaligned center
-            # makes disasm_around's byte-offset window start mid-instruction
-            # and decode garbage for the whole request -- most likely to bite
-            # exactly on the `(lo + hi) // 2` fallback above, or once `cnt`
-            # has been halved down to an odd number by the retry loop below.
-            return result & ~0x3
-
-        def _attempt(cnt: int, ctr: int) -> List:
-            rows = disasm_around(self.dbg.target, pc, count=cnt,
-                                  read_mem=self.dbg.read_memory, center=ctr,
-                                  frame=self.dbg.frame())
-            if bounds is not None:
-                lo, hi = bounds
-                rows = [r for r in rows if lo <= r.addr < hi]
-            return rows
-
-        # target.ReadInstructions (inside disasm_around) is all-or-nothing:
-        # if `count` instructions would run past the end of contiguously
-        # mapped memory it returns an *empty* list rather than a partial one.
-        # A huge `count` first clamps the center way out past `hi` (there's
-        # nowhere for a window that big to fit), so retrying with a smaller
-        # count must *recompute* the center from scratch each time -- reusing
-        # the previous (now oversized) center just repeats the same failure.
-        # The post-bounds-filter is checked too (not just the raw decode
-        # result), since a fit-by-force window can decode fine but land
-        # entirely outside the range on a very small function.
-        rows = _attempt(count, _clamp(count))
-        attempts = 0
-        while not rows and count > 2 and attempts < 20:
-            count = max(2, count // 2)
-            count = count + (count % 2)  # keep it even every halving, not just once
-            rows = _attempt(count, _clamp(count))
-            attempts += 1
+        center = pc if addr is None else addr
+        if not 0 < center < 1 << 64 or center % 4:
+            return {"ok": False, "error": "Choose a 4-byte aligned ARM64 instruction address."}
+        rows = disasm_around(self.dbg.target, pc, count=count, center=center,
+                             bounds=self._function_bounds(center))
+        if not any(r.addr == center for r in rows):
+            return {"ok": False, "error": "No instruction at {:#x}.".format(center)}
         return {"ok": True, "instructions": [
             {"addr": r.addr, "bytes": r.raw.hex(), "mnemonic": r.mnemonic,
              "operands": r.operands, "comment": r.comment, "is_pc": r.is_pc}
@@ -725,44 +664,26 @@ class AgentSession:
         sb_addr = lldb.SBAddress(addr, target)
         ctx = target.ResolveSymbolContextForAddress(
             sb_addr, lldb.eSymbolContextFunction | lldb.eSymbolContextSymbol)
-        fn = ctx.GetFunction()
-        if fn and fn.IsValid():
-            lo = fn.GetStartAddress().GetLoadAddress(target)
-            hi = fn.GetEndAddress().GetLoadAddress(target)
-            if lo != lldb.LLDB_INVALID_ADDRESS and hi > lo:
-                return lo, hi
-        sym = ctx.GetSymbol()
-        if sym and sym.IsValid():
-            lo = sym.GetStartAddress().GetLoadAddress(target)
-            hi = sym.GetEndAddress().GetLoadAddress(target)
-            if lo != lldb.LLDB_INVALID_ADDRESS and hi > lo:
-                return lo, hi
-        return None
-
-    def _text_bounds(self) -> Optional[tuple]:
-        target = self.dbg.target
-        if not target:
-            return None
-        exe_name = target.GetExecutable().GetFilename() or ""
-        for m in target.module_iter():
-            if (m.GetFileSpec().GetFilename() or "") != exe_name:
-                continue
-            sec = m.FindSection("__TEXT")
-            if not sec or not sec.IsValid():
-                continue
-            sub = sec.FindSubSection("__text")
-            if sub and sub.IsValid():
-                lo = sub.GetLoadAddress(target)
-                return lo, lo + sub.GetByteSize()
+        for item in (ctx.GetFunction(), ctx.GetSymbol()):
+            if item and item.IsValid():
+                lo = item.GetStartAddress().GetLoadAddress(target)
+                hi = item.GetEndAddress().GetLoadAddress(target)
+                if lo <= addr < hi < lldb.LLDB_INVALID_ADDRESS:
+                    return lo, hi
         return None
 
     def cmd_read_memory(self, addr: int, size: int) -> dict:
+        if not 1 <= size <= 16 * 1024 * 1024 or addr < 0 or addr + size > 1 << 64:
+            raise ValueError("Read 1 byte to 16 MiB at a time within the 64-bit address space.")
+        if self._awaiting_event or not self._process_stopped():
+            raise SessionError("Pause the target and wait for the stop before reading memory.")
         data = self.dbg.read_memory(addr, size)
         if not data and size:
             return {"ok": False, "error": "read failed or unreadable"}
         printable = sum(1 for b in data if 32 <= b < 127)
         ascii_ = printable / len(data) > 0.6 if data else False
-        return {"ok": True, "addr": addr, "hex": data.hex(),
+        return {"ok": True, "addr": addr, "hex": data.hex(), "bytes_read": len(data),
+                "complete": len(data) == size,
                 "ascii": data.decode("ascii", "replace") if ascii_ else None}
 
     def cmd_memory_search(self, args: dict) -> dict:
@@ -786,7 +707,7 @@ class AgentSession:
         hits, scanned = self.dbg.memory_search(needle, **kwargs)
         return {"ok": True, "coverage": self.dbg.last_scan, "hits": [hex(h) for h in hits], "bytes_scanned": scanned}
 
-    def cmd_restart(self) -> dict:
+    def cmd_restart(self, *, at_loader=False, run_id=None) -> dict:
         if self.attach_pid:
             return {"ok": False, "error": "restart not available for an attached process"}
         if not self.dbg.target or not self.dbg.target.IsValid():
@@ -800,10 +721,11 @@ class AgentSession:
                      "refusing to restart: {!r} is no longer executable "
                      "(deleted, replaced, or permissions changed?)".format(self.program)}
         try:
-            self.dbg.prepare_restart(self.tracer)
+            self.dbg.prepare_restart(self.tracer, at_loader=at_loader, run_id=run_id)
         except (RuntimeError, ValueError, OSError) as error:
             return {'ok': False, 'error': str(error)}
         self._last_handled_stop = None
+        self._awaiting_event = False
         # A pending fork/exec decision refers to a breakpoint hit in the
         # process we're about to kill -- resolving it after relaunch would
         # act on the wrong (or a nonexistent) stop. Restart makes it moot.
@@ -830,19 +752,7 @@ class AgentSession:
                 self.dbg.set_bp_enabled(bid, True)
         for warning in self.dbg.restart_warnings:
             self._log(warning, error=True)
-        self._drain_lldb_pipe()
-        proc = self.dbg.process
-        result: dict = {"ok": True, "console": self._drain_console()}
-        if proc and proc.IsValid():
-            st = proc.GetState()
-            if st == lldb.eStateStopped:
-                self.dbg.select_stopped_thread()
-                result["event"] = "stop"
-                result["stop"] = self._describe_stop()
-            elif st == lldb.eStateExited:
-                result["event"] = "exited"
-                result["exit"] = self._describe_exit()
-        return result
+        return self._launch_result()
 
     # -- the event pump ----------------------------------------------------
 
@@ -859,11 +769,12 @@ class AgentSession:
             return {"ok": False, "error":
                      "process is not running (already exited or never started); "
                      "use 'restart' to relaunch"}
-        if max_wait is not None and not isinstance(max_wait, (int, float)):
+        if max_wait is not None and (type(max_wait) not in (int, float)
+                                     or not math.isfinite(max_wait) or max_wait < 0):
             # Validate before resume() runs -- otherwise a bad timeout value
             # resumes the process and then blows up on the comparison below,
             # leaving it running uncontrolled with no way back but interrupt.
-            return {"ok": False, "error": "timeout must be a number, got {!r}".format(max_wait)}
+            return {"ok": False, "error": "timeout must be a finite non-negative number"}
         if resume is not None:
             cloak_ok, cloak_error = self.dbg.analysis_cloak.validate_integrity(
                 self.tracer.hardware_bp_ids)
@@ -893,6 +804,7 @@ class AgentSession:
             # removes it from the listener queue, so that stop was gone for
             # good -- a later `wait` would just hang or time out again).
             if deadline is not None and time.monotonic() >= deadline:
+                self._awaiting_event = True
                 return {"ok": True, "event": "running",
                         "console": self._drain_console(),
                         "note": "still running after {}s; call 'wait' or 'interrupt'".format(max_wait)}
@@ -915,30 +827,17 @@ class AgentSession:
                     return hit
                 continue
             etype = event.GetType()
-            if etype & lldb.SBProcess.eBroadcastBitSTDOUT:
-                proc = lldb.SBProcess.GetProcessFromEvent(event)
-                chunk = proc.GetSTDOUT(4096)
-                if chunk:
-                    self._log(chunk)
+            state = (lldb.SBProcess.GetStateFromEvent(event)
+                     if etype & lldb.SBProcess.eBroadcastBitStateChanged else None)
+            if (etype & (lldb.SBProcess.eBroadcastBitSTDOUT | lldb.SBProcess.eBroadcastBitSTDERR)
+                    or state in (lldb.eStateStopped, lldb.eStateExited, lldb.eStateCrashed)):
+                for output in process_output(p, final=state == lldb.eStateExited):
+                    self._log(output.text, error=output.is_error, stream=True)
+            if state is None:
                 hit = _deadline_hit()
                 if hit is not None:
                     return hit
                 continue
-            if etype & lldb.SBProcess.eBroadcastBitSTDERR:
-                proc = lldb.SBProcess.GetProcessFromEvent(event)
-                chunk = proc.GetSTDERR(4096)
-                if chunk:
-                    self._log(chunk, error=True)
-                hit = _deadline_hit()
-                if hit is not None:
-                    return hit
-                continue
-            if not (etype & lldb.SBProcess.eBroadcastBitStateChanged):
-                hit = _deadline_hit()
-                if hit is not None:
-                    return hit
-                continue
-            state = lldb.SBProcess.GetStateFromEvent(event)
             if state == lldb.eStateRunning:
                 hit = _deadline_hit()
                 if hit is not None:
@@ -961,6 +860,7 @@ class AgentSession:
                         return hit
                     continue
                 self._last_handled_stop = stop_key
+                self._awaiting_event = False
                 self.dbg.select_stopped_thread()
                 from macdbg.core.session_controller import prepare_stop
                 preparation = prepare_stop(self.dbg, observed_ns, self._log)
@@ -1038,6 +938,7 @@ class AgentSession:
                 return {"ok": True, "event": "stop", "stop": self._describe_stop(),
                         "console": self._drain_console()}
             if state == lldb.eStateExited:
+                self._awaiting_event = False
                 self.dbg.offline_network.drain()
                 self.dbg.offline_network.disable()
                 self.dbg.instruction_trace.observe_stop()
@@ -1048,6 +949,7 @@ class AgentSession:
                 return {"ok": True, "event": "exited", "exit": self._describe_exit(),
                         "console": self._drain_console()}
             if state in (lldb.eStateCrashed, lldb.eStateDetached, lldb.eStateInvalid):
+                self._awaiting_event = False
                 self.dbg.offline_network.drain()
                 self.dbg.offline_network.disable()
                 self.dbg.instruction_trace.observe_stop()
@@ -1069,16 +971,6 @@ class AgentSession:
         for hit in self.tracer.flush_network(self.dbg.process):
             self._trace_count = self.trace_log.append(hit.category, hit.call, **hit.details)["n"]
 
-    @staticmethod
-    def _stop_bp_ids(thread) -> List[int]:
-        ids: List[int] = []
-        n = thread.GetStopReasonDataCount()
-        i = 0
-        while i < n:
-            ids.append(thread.GetStopReasonDataAtIndex(i))
-            i += 2
-        return ids
-
     def _check_pending_interactive(self) -> Optional[dict]:
         process = self.dbg.process
         if not process or not process.IsValid():
@@ -1089,7 +981,7 @@ class AgentSession:
             return None
         if thread.GetStopReason() != lldb.eStopReasonBreakpoint and script_bp is None:
             return None
-        bp_ids = [script_bp] if script_bp is not None else self._stop_bp_ids(thread)
+        bp_ids = [script_bp] if script_bp is not None else breakpoint_ids(thread)
         if not bp_ids:
             return None
         if self.dbg.exec_bp_ids:
@@ -1136,7 +1028,7 @@ class AgentSession:
         # if one is also present at this stop, surface it instead of continuing.
         thread = self.dbg.process.GetSelectedThread()
         hidden = self._hidden_bp_ids()
-        if any(b not in hidden for b in self._stop_bp_ids(thread)):
+        if any(b not in hidden for b in breakpoint_ids(thread)):
             return False
         self.dbg.cont()
         return True
@@ -1171,6 +1063,7 @@ class AgentSession:
 
     def _hidden_bp_ids(self) -> set:
         ids = self.tracer.hidden_ids()
+        ids.update(self.dbg.exit_watch.ids)
         ids.update(self.dbg.memory_analysis.hidden_ids())
         ids.update(self.dbg.offline_network.hidden_ids())
         if getattr(self.dbg, 'entry_plan', None) and self.dbg.entry_plan.bp:
@@ -1203,13 +1096,7 @@ class AgentSession:
         return ids
 
     def _describe_exit(self) -> dict:
-        p = self.dbg.process
-        if not p or not p.IsValid():
-            return {"text": "process exited."}
-        code = p.GetExitStatus()
-        desc = p.GetExitDescription() or ""
-        text = "process exited with code {}".format(code) + (" ({})".format(desc) if desc else "") + "."
-        return {"text": text, "code": code, "description": desc}
+        return investigation.record_exit(self.dbg, self.tracer)
 
     def _describe_stop(self) -> dict:
         from ..core.session_controller import describe_stop
@@ -1218,11 +1105,11 @@ class AgentSession:
 
     # -- console buffer ------------------------------------------------
 
-    def _log(self, text: str, error: bool = False) -> None:
+    def _log(self, text: str, error: bool = False, *, stream=False) -> None:
         if error:
             text = "\n".join("! " + l for l in text.splitlines()) + ("\n" if text.endswith("\n") else "")
         if getattr(self.dbg, 'run', None):
-            self.dbg.run.console(text)
+            self.dbg.run.console(text, stream=stream)
         self._console.append(text)
 
     def _drain_lldb_pipe(self) -> None:

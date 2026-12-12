@@ -507,8 +507,8 @@ class AutomaticClock:
                     raise
         return matched and not foreign
 
-    def status(self):
-        ok, message = self.validate()
+    def status(self, *, validate=True):
+        ok, message = self.validate() if validate else (False, self.last_error)
         return {"enabled": self.enabled, "safe": self.enabled and ok,
                 "error": self.last_error if ok else message,
                 "scope": "main-executable callers and scanned main text",

@@ -26,8 +26,8 @@ See [Investigations](../../../docs/investigations.md) for comparison, notes exch
 | `select_thread` | `{"thread_id":1234}`; use `tid`, not the display index. |
 | `backtrace` | `frames[]`: `index`, `pc`, `function`, `module`. |
 | `modules` | `modules[]`: `name`, `base`, `size`, `triple`. |
-| `disasm` | `{"addr":"0x100004000","count":32}`; omit address for current PC. Stops at the containing function/section boundary. |
-| `read_memory` | `{"addr":"0x100004000","size":64}` → `hex`, optional `ascii`. |
+| `disasm` | `{"addr":"0x100004000","count":32}` → `instructions[]`. Omit the address for the current PC. Use a 4-byte aligned address and a count of 1–4096. The window stays inside the containing function or section when resolved. |
+| `read_memory` | `{"addr":"0x100004000","size":64}` → `hex`, `bytes_read`, `complete`, optional `ascii`. Read 1 byte to 16 MiB per request while stopped. |
 | `write_memory` | `{"addr":"0x100004000","hex":"00000000"}`. Changes live memory; restart reloads the binary. |
 | `write_register` | `{"name":"w8","value":0}`. |
 | `set_pc` | `{"addr":"0x100004000"}`; changes PC without running. |
@@ -62,7 +62,40 @@ breakpoint at that address. `breakpoint_list.breakpoints[]` uses `id`, `addr`,
 Internal defense/tracer IDs are hidden by default and reject structured edits.
 Manage their owner with `defense_disable` / `tracer_disable` instead.
 
+## Inspection stops
+
+For an early exit, use `./agent.sh start --session inspect --pause-on-exit /path/to/program`.
+The first supported exit call pauses once per run, even in an initializer.
+Check `boot.stop` or the next `event:stop` for `reason:"before_exit"`, `symbol`,
+`requested_code` when available and `exit_frames`. Inspect memory or the live
+backtrace before continuing. Restart rearms the stop.
+
+If the program has already exited and `exit.exited_before_entry` is true, use
+`restart` with `{"at_loader":true,"run_id":"ID_FROM_EXIT"}`. Copy the ID
+from `exit.run_id`. On reconnect, `status` reports the same `run_id`,
+`exit_code` and `exited_before_entry`. A stale ID is rejected. This reuses the launch inputs and
+keeps the loader as the first stop on later restarts. Verify
+`status.before_initializers` and review the active settings before continuing.
+
+While stopped, use `exit_watch` with `{"enabled":true}` or `{"enabled":false}`.
+Omit arguments for status. Unresolved names can resolve when libraries load.
+Forced termination and fatal signals can end the process without a library call.
+
+To pause at supported environment queries with a direct executable caller,
+start tracing with `{"preset":"environment","pause_on_query":true}`.
+Look for `reason:"environment_query"`. For both stop types `call_site` is the
+verified call instruction when available, and `caller` is the unwound return address.
+Continue lets the call proceed. See [coverage limits](../../../docs/analysis-stops.md).
+
 ## Tracing
+
+Use `tracer_enable` with `{"preset":"environment"}` to observe system and environment queries.
+Check `tracer_config.active_hooks` for `state`, `resolved` and `locations`.
+`locations` counts known addresses, including disabled sites. `resolved` counts
+installed sites. States are `ready`, `pending`, `partial`, `disabled` and `missing`.
+A named query records the key.
+This preset does not read the returned environment string. Ordinary runtime code
+also makes these calls. Review caller context before attributing intent.
 
 ```sh
 ./agent.sh cmd SESSION tracer_enable --json '{"hardware":true}'
@@ -74,8 +107,9 @@ Manage their owner with `defense_disable` / `tracer_disable` instead.
 
 Enable before the calls you want to observe; nothing is captured retroactively.
 Each hit has `n`, `category` (`FILE`, `NET`, `PROC`), `call`, timestamp, PID/TID,
-caller location and raw argument registers. These are API entry observations,
-not return-value or success reports. Reuse the highest `n` as the next `since`
+caller location and raw argument registers. By default the trace records API entry.
+Request `"returns":true` for supported file and network results.
+Reuse the highest `n` as the next `since`
 cursor. The response retains the latest 2,000 hits; check `first_available` for a
 gap and read `path` for the full JSONL log. `total` counts all recorded hits.
 Hardware mode preserves code bytes but has finite

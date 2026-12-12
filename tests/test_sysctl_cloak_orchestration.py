@@ -261,6 +261,7 @@ class AgentStopDeliveryTests(unittest.TestCase):
         process.IsValid.return_value = True
         current = [5, 1]
         process.GetState.side_effect = lambda: current[0]
+        process.GetSTDOUT.return_value = process.GetSTDERR.return_value = ""
         process.GetStopID.side_effect = lambda: current[1]
         process.GetProcessID.return_value = 2079
         events = iter([(5, 1), (5, 1), (5, 2), (10, 3)])

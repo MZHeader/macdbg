@@ -1,10 +1,7 @@
-"""Headless debugger engine for the web GUI.
+"""GUI command worker and event publisher.
 
-Owns Debugger + Tracer (under system Python 3.9, no tkinter), reuses macdbg's
-core engine and the TUI's stop-dispatch orchestration, and pushes JSON snapshots
-/ console / trace / prompt events to subscribers (the SSE stream). All LLDB
-access is serialised onto a single worker thread; the HTTP layer only ever calls
-:meth:`command` / :meth:`subscribe`, which are thread-safe.
+The worker serializes debugger commands and stop handling. The LLDB listener
+delivers output and queues stop events. HTTP threads use command and subscribe.
 """
 from __future__ import annotations
 
@@ -19,6 +16,7 @@ from typing import Dict, List, Optional
 import lldb
 
 from macdbg.core import investigation
+from macdbg.core.session_controller import breakpoint_ids
 from macdbg.core.debugger import Debugger
 from macdbg.core.disasm import disasm_around, extract_addr
 from macdbg.core.events import EventPump, OutputEvent, StopEvent
@@ -57,6 +55,7 @@ class Engine:
         self.program = program
         self.program_args = program_args or []
         self.attach_pid = attach_pid
+        self._startup_error = None
 
         self.dbg = Debugger()
         self.tracer = Tracer()
@@ -116,7 +115,7 @@ class Engine:
         self.pump = EventPump(
             self.dbg.listener,
             on_stop=lambda e: self.submit(self._on_stop_event, e),
-            on_output=lambda e: self._console(e.text, error=e.is_error),
+            on_output=self._process_output,
         )
         self.pump.start()
         threading.Thread(target=self._pump_output, name="lldb-output",
@@ -203,34 +202,43 @@ class Engine:
 
     def _start_session(self) -> None:
         self._ensure_host_platform()
-        if self.attach_pid:
-            try:
-                self.dbg.attach_pid(self.attach_pid)
-                self._console("attached to pid {}".format(self.attach_pid))
-                self._maybe_start_interpose_reader()
-                self._emit_state()
-            except Exception as e:
-                self._console("attach failed: {}".format(e), error=True)
-        elif self.program:
-            self._launch(self.program, self.program_args)
-        else:
-            self._console("no target loaded. Open a target or attach to a pid, or "
-                          "type an lldb command in the console.")
-        self._emit({"t": "meta", "target": self.program or "",
-                    "attach": self.attach_pid or 0})
-
-    def _launch(self, program: str, args: List[str]) -> None:
         try:
-            self._ensure_host_platform()
-            self._prepare_target_change()
-            self.dbg.create_target(program)
-            self.dbg.launch(list(args))
+            if self.attach_pid is not None:
+                self._c_attach({"pid": self.attach_pid})
+                self._maybe_start_interpose_reader()
+            elif self.program:
+                self._launch(self.program, self.program_args)
+            else:
+                self._console("Open a target or attach to a process.")
+        except Exception as e:
+            self._startup_error = str(e)
+            self._console(self._startup_error, error=True)
+            self._emit_state()
+
+    def _launch(self, program: str, args: List[str], *, config=None, stop_at=None,
+                profile="manual", setup=()) -> None:
+        self._ensure_host_platform()
+        # Save before loading the replacement, which may be the same binary.
+        self._save_session()
+        self.dbg.create_target(program, before_replace=self._prepare_target_change)
+        self.program, self.program_args, self.attach_pid = program, args, None
+        self._launch_setup, self._launch_profile = list(setup), profile
+        if config is not None:
+            self.dbg.launch_options = config
+        if stop_at is not None:
+            self.dbg.launch_stop = stop_at
+        try:
+            self.dbg.launch(list(args), pause_on_exit='pause_on_exit' in setup)
             restored = self.dbg.restore_stored_breakpoints()
             import shlex
-            self.workspace.preferences.remember({'path':program,'args_text':shlex.join(args),
-                'stop_at':self.dbg.launch_stop,'profile':getattr(self,'_launch_profile','manual'),
-                'setup':getattr(self,'_launch_setup',[]), 'cwd':self.dbg.launch_options['cwd'],
-                'inherit':self.dbg.launch_options['inherit']})
+            try:
+                self.workspace.preferences.remember({
+                    'path': program, 'args_text': shlex.join(args), 'profile': profile,
+                    'stop_at': self.dbg.launch_stop, 'setup': self._launch_setup,
+                    'cwd': self.dbg.launch_options['cwd'], 'inherit': self.dbg.launch_options['inherit']})
+            except (OSError, ValueError) as error:
+                # A failed write to Recents must not skip requested launch controls.
+                self._console("Could not save recent target: {}".format(error), error=True)
             self._console("launched {}".format(program))
             if self.dbg.state:
                 self._console("[state] sha={}… ({} bp, {} comment, {} bookmark, "
@@ -243,28 +251,37 @@ class Engine:
             if p and p.IsValid():
                 st = p.GetState()
                 if st == lldb.eStateStopped:
-                    stage = "[loader] stopped before initializers" if self.dbg.is_stopped_before_initializers() else "[entry] stopped at entry"
-                    self._console("{} {:#x}".format(stage, self.dbg.pc() or 0))
-                    self._apply_launch_setup()
+                    if self.dbg.exit_watch.hit:
+                        self._console(self._describe_stop())
+                    else:
+                        stage = "[loader] stopped before initializers" if self.dbg.is_stopped_before_initializers() else "[entry] stopped at entry"
+                        self._console("{} {:#x}".format(stage, self.dbg.pc() or 0))
+                        self._apply_launch_setup()
                     investigation.checkpoint(self.dbg, self.tracer)
-                    self._emit_state()
-                    # Scanning the whole binary's string sections can take a beat
-                    # on a large target; defer it so it never gates the first
-                    # paint of disasm/registers. It only feeds the (non-default)
-                    # Strings tab, which starts empty and fills on the re-emit.
-                    self.submit(self._extract_bin_strings)
+                    self.submit(self._extract_bin_strings, self.dbg.run.id)
                 elif st == lldb.eStateExited:
-                    self._console(self._describe_exit(), error=True)
-        except Exception as e:
-            self._console("launch failed: {}".format(e), error=True)
-
-    def _extract_bin_strings(self) -> None:
-        try:
-            self._strings_bin = self.dbg.extract_strings(min_len=5)
-        except Exception:
-            return
-        if self._strings_bin:
+                    self._console(self._describe_exit(during_launch=True), error=True)
+        finally:
+            # Launch can fail or the process can exit before reaching main.
             self._emit_state()
+
+    def _extract_bin_strings(self, run_id) -> None:
+        if not self.dbg.run or self.dbg.run.id != run_id:
+            return
+        try:
+            self._strings_bin = self.dbg.extract_strings(min_len=5, limit=4000)
+        except Exception as error:
+            self._console("[strings] " + str(error), error=True)
+            return
+        self._emit(self._strings_snapshot())
+
+    def _strings_snapshot(self):
+        """Send the string table only on change or subscriber reconnect."""
+        rows = [["bin", hex(a), len(s), s] for a, s in self._strings_bin]
+        rows.extend(["live", hex(a), len(s), s, hit['encoding'], hit['region']]
+                    for (a, s), hit in zip(self._strings_live, self._string_scan.get('hits', [])))
+        return {"t": "strings_snapshot", "run_id": self.dbg.run.id if self.dbg.run else None,
+                "rows": rows}
 
     # ---- event fan-out -------------------------------------------------------
     def subscribe(self) -> "queue.Queue":
@@ -280,6 +297,7 @@ class Engine:
             self._emit_state()
         else:
             subscriber.put_nowait(self._build_state())
+            subscriber.put_nowait(self._strings_snapshot())
             subscriber.put_nowait({"t": "trace_snapshot", **self.trace_log.snapshot()})
             with self._console_lock:
                 subscriber.put_nowait({"t": "console_snapshot", "rows": list(self._console_history)})
@@ -290,6 +308,9 @@ class Engine:
 
     def _decision_stop(self, thread, bp_id):
         self._decision_context = self.dbg.decision_context(thread, bp_id)
+
+    def _caller_location(self):
+        return self._decision_context.get('call_site') or self._decision_context.get('caller')
 
     def _record_decision(self, name, outcome, **details):
         try:
@@ -302,7 +323,7 @@ class Engine:
     def _emit_fork_prompt(self):
         context = self._decision_context
         self._emit({'t': 'prompt', 'kind': 'fork', 'name': self._pending_fork[0],
-                    'caller': context.get('caller'), 'token': context.get('decision_id')})
+                    'caller': self._caller_location(), 'token': context.get('decision_id')})
 
     def _emit_exec_prompt(self, **details):
         if self._pending_exec is None:
@@ -310,7 +331,7 @@ class Engine:
         name, command, _bid = self._pending_exec
         script_details = (self.dbg.script_exec.prompt_details() if name.startswith('OSA') else {})
         self._emit({'t': 'prompt', 'kind': 'exec', 'name': name, 'cmd': command,
-                    'token': self._pending_exec_token, 'caller': self._decision_context.get('caller'), **script_details, **details})
+                    'token': self._pending_exec_token, 'caller': self._caller_location(), **script_details, **details})
 
     def unsubscribe(self, q) -> None:
         with self._subs_lock:
@@ -333,9 +354,14 @@ class Engine:
                         break
                 q.put_nowait({"t": "resync"})
 
-    def _console(self, text: str, error: bool = False) -> None:
+    def _process_output(self, event: OutputEvent):
+        process = self.dbg.process
+        if process and process.GetProcessID() == event.process_id:
+            self._console(event.text, error=event.is_error, stream=True)
+
+    def _console(self, text: str, error: bool = False, *, stream=False) -> None:
         if self.dbg.run:
-            self.dbg.run.console(text)
+            self.dbg.run.console(text, stream=stream)
         if len(text) > 65536:
             text = text[:65536] + "\n[console output shortened; use LLDB file output for a full dump]"
         with self._console_lock:
@@ -389,11 +415,15 @@ class Engine:
         state['identity_profile'] = dict(dbg.analysis_cloak.identity_profile)
         state["before_initializers"] = dbg.is_stopped_before_initializers()
         state['at_entry'] = dbg.is_stopped_at_entry_point()
-        state["can_restart"] = bool(self.program and not self.attach_pid)
+        state["can_restart"] = bool(self.program and not self.attach_pid and dbg.state)
+        state["target"] = dbg.state.binary_path if dbg.state else ""
+        state["startup_error"] = self._startup_error
+        state["triple"] = dbg.target.GetTriple() if dbg.target else ""
         state["pending_decision"] = ("exec" if self._pending_exec else
                                       "fork" if self._pending_fork else None)
         if state["process_state"] == "exited":
             state["exit_code"] = dbg.process.GetExitStatus()
+            state["exited_before_entry"] = bool(dbg.run and dbg.run.info.get('exited_before_entry'))
 
         center = disasm_center if disasm_center is not None else self._disasm_follow
         state['code_location'] = None
@@ -448,13 +478,13 @@ class Engine:
                                   if dbg.state and not dbg._attached else [])
         state["threads"] = [
             [str(tid), idx, name, "{:#x}".format(tpc), fn or ""]
-            for tid, idx, name, tpc, fn in dbg.threads()]
+            for tid, idx, name, tpc, fn in dbg.threads()] if frame else []
         state["modules"] = [
             [name or "", "{:#x}".format(b), "{:#x}".format(sz), triple or ""]
             for name, b, sz, triple in dbg.modules()]
         state["backtrace"] = [
             [idx, "{:#x}".format(fpc), fn or "", mod or ""]
-            for idx, fpc, fn, mod in dbg.backtrace()]
+            for idx, fpc, fn, mod in dbg.backtrace()] if frame else []
         from macdbg.core.patch_export import patch_id
         state['run_id'] = dbg.run.id if dbg.run else None
         state['sample_hash'] = dbg.state.sha256 if dbg.state else None
@@ -466,10 +496,6 @@ class Engine:
                               p.new.hex(" "), len(p.new)]
                              for i, p in enumerate(dbg.state.patches)]
                             if dbg.state else [])
-        state["strings"] = ([["bin", "{:#x}".format(a), len(s), s]
-                             for a, s in self._strings_bin[:4000]]
-                            + [["live", "{:#x}".format(a), len(s), s, hit['encoding'], hit['region']]
-                               for (a, s), hit in zip(self._strings_live, self._string_scan.get('hits', []))])
         state['edit_history'] = self.workspace.history()
         if state['process_state']=='stopped':
             state['breakpoint_details'] = self.workspace.breakpoints()
@@ -482,18 +508,18 @@ class Engine:
         self._last_stop_event_key = None
 
     def _on_stop_event(self, e: StopEvent) -> None:
-        if e.process_id and self.dbg.process and self.dbg.process.IsValid():
-            if e.process_id != self.dbg.process.GetProcessID():
+        process = self.dbg.process
+        if process and process.IsValid():
+            if e.process_id and e.process_id != process.GetProcessID():
+                return
+            # An SBProcess can already be invalid when its exit reaches the
+            # pump, leaving a zero PID. Never finalize the replacement run.
+            if process.GetState() != e.state:
                 return
         if e.state == lldb.eStateStopped and e.stop_id:
-            process = self.dbg.process
             if not process or not process.IsValid():
                 return
-            if process.GetState() != lldb.eStateStopped:
-                return
             process_id = process.GetProcessID()
-            if e.process_id and process_id != e.process_id:
-                return
             if process.GetStopID() != e.stop_id:
                 return
             stop_key = (process_id, e.stop_id)
@@ -605,26 +631,12 @@ class Engine:
             self._console("process " + e.description)
             self._emit_state()
 
-    def _describe_exit(self) -> str:
-        p = self.dbg.process
-        if not p or not p.IsValid():
-            return "process exited."
-        desc = p.GetExitDescription() or ""
-        return "process exited with code {}{}.".format(
-            p.GetExitStatus(), " ({})".format(desc) if desc else "")
+    def _describe_exit(self, *, during_launch=False) -> str:
+        return investigation.record_exit(self.dbg, self.tracer, during_launch=during_launch)['text']
 
     def _describe_stop(self) -> str:
         from macdbg.core.session_controller import describe_stop
         return describe_stop(self.dbg)['text']
-
-    @staticmethod
-    def _stop_bp_ids(thread) -> List[int]:
-        ids = []
-        i, n = 0, thread.GetStopReasonDataCount()
-        while i < n:
-            ids.append(thread.GetStopReasonDataAtIndex(i))
-            i += 2
-        return ids
 
     def _handle_anti_debug_hit(self) -> bool:
         p = self.dbg.process
@@ -646,7 +658,7 @@ class Engine:
             return True
         if thread.GetStopReason() != lldb.eStopReasonBreakpoint and script_bp is None:
             return False
-        bp_ids = [script_bp] if script_bp is not None else self._stop_bp_ids(thread)
+        bp_ids = [script_bp] if script_bp is not None else breakpoint_ids(thread)
         if not bp_ids:
             return False
         exec_bp = next((b for b in bp_ids if b in self.dbg.exec_bp_ids), None) \
@@ -661,7 +673,7 @@ class Engine:
                     self._decision_stop(thread, exec_bp)
                     self._pending_exec_token = self._decision_context['decision_id']
                     self._record_decision(name, 'Observed', command=cmd, decision='Pending')
-                    self._emit_state(disasm_center=self._decision_context.get('caller'))
+                    self._emit_state(disasm_center=self._caller_location())
                     self._emit_exec_prompt()
                     return True
         if self.dbg.fork_interactive and self.dbg.fork_bp_ids:
@@ -672,7 +684,7 @@ class Engine:
                     self._pending_fork = (name,)
                     self._decision_stop(thread, fork_bp)
                     self._record_decision(name, 'Observed', decision='Pending')
-                    self._emit_state(disasm_center=self._decision_context.get('caller'))
+                    self._emit_state(disasm_center=self._caller_location())
                     self._emit_fork_prompt()
                     return True
         from macdbg.core.session_controller import handle_defenses
@@ -697,7 +709,7 @@ class Engine:
             return False
         thread = self.dbg.process.GetSelectedThread()
         hidden = self._hidden_bp_ids()
-        if any(b not in hidden for b in self._stop_bp_ids(thread)):
+        if any(b not in hidden for b in breakpoint_ids(thread)):
             return False
         self.dbg.cont()
         return True
@@ -725,6 +737,7 @@ class Engine:
 
     def _hidden_bp_ids(self) -> set:
         ids = self.tracer.hidden_ids()
+        ids.update(self.dbg.exit_watch.ids)
         ids.update(self.dbg.memory_analysis.hidden_ids())
         ids.update(self.dbg.offline_network.hidden_ids())
         if getattr(self.dbg, 'entry_plan', None) and self.dbg.entry_plan.bp:
@@ -808,7 +821,8 @@ class Engine:
             return {"ok": False, "error": "unknown command {!r}".format(name)}
         if name in self._SYNC:
             try:
-                return {"ok": True, "result": self._run_sync(handler, self, args)}
+                timeout = 30 if name in ('open_target', 'attach') else 10
+                return {"ok": True, "result": self._run_sync(handler, self, args, timeout=timeout)}
             except Exception as e:
                 return {"ok": False, "error": str(e)}
         self.submit(handler, self, args)
@@ -906,7 +920,7 @@ class Engine:
             self._console("[restart] no target loaded", error=True)
             return
         try:
-            self.dbg.prepare_restart(self.tracer)
+            self.dbg.prepare_restart(self.tracer, at_loader=a.get('at_loader', False), run_id=a.get('run_id'))
         except (RuntimeError, OSError, ValueError) as error:
             self._console('[restart] ' + str(error), error=True)
             return
@@ -940,13 +954,21 @@ class Engine:
         self._mem_follow = None
         self._disasm_follow = None
         proc = self.dbg.process
+        self._emit({"t": "trace_clear"})
+        for warning in self.dbg.restart_warnings:
+            self._console('[restart] ' + warning, error=True)
         if proc and proc.IsValid() and proc.GetState() == lldb.eStateStopped:
-            self._emit({"t": "trace_clear"})
-            for warning in self.dbg.restart_warnings:
-                self._console('[restart] ' + warning, error=True)
-            self._console("[restart] relaunched, at entry {:#x}".format(self.dbg.pc() or 0))
+            if self.dbg.is_stopped_before_initializers():
+                self._console("[restart] Paused in the loader before initializers.")
+            else:
+                self._console("[restart] " + self._describe_stop())
             self._maybe_start_interpose_reader()
-            self._emit_state()
+            if not self._strings_bin:
+                self.submit(self._extract_bin_strings, self.dbg.run.id)
+        elif proc and proc.IsValid() and proc.GetState() == lldb.eStateExited:
+            self._console(self._describe_exit(during_launch=True), error=True)
+        self._emit_state()
+        self._emit(self._strings_snapshot())
 
     def _c_toggle_bp(self, a):
         addr = self._addr(a) if a.get("addr") is not None else self.dbg.pc()
@@ -1314,6 +1336,7 @@ class Engine:
             self._console("[strings] scan failed: {}".format(e), error=True)
             return
         self._console("[strings] {} live string(s)".format(len(self._strings_live)))
+        self._emit(self._strings_snapshot())
         self._emit_state()
 
     # -- defenses
@@ -1511,6 +1534,10 @@ class Engine:
         self._console("[anti-debug] fork intercept prompt: {}".format(
             "ON" if d.fork_interactive else "OFF"))
 
+    def _t_pause_on_exit(self):
+        watch = self.dbg.exit_watch
+        watch.configure(not watch.enabled)
+
     def _t_exec_sandbox(self):
         d = self.dbg
         self._refresh_after_defense([(d.disable_exec_sandbox if d.exec_bp_ids else d.enable_exec_sandbox)()])
@@ -1568,6 +1595,8 @@ class Engine:
             "fork_identity": d.fork_mode == "identity",
             "fork_interactive": bool(d.fork_interactive),
             "fork_trace": bool(d.interpose_enabled),
+            "pause_on_exit": d.exit_watch.enabled,
+            "exit_watch": d.exit_watch.status(),
             "exec_sandbox": bool(d.exec_bp_ids),
             "exec_interactive": bool(d.exec_interactive),
         }
@@ -1789,13 +1818,9 @@ class Engine:
         return out
 
     def _c_open_target(self, a):
-        path = (a.get("path") or "").strip()
+        path = a.get("path")
         if not path:
-            return
-        import os
-        if not os.path.isfile(path) or not os.access(path, os.X_OK):
-            self._console("[open] select an executable file", error=True)
-            return
+            raise ValueError("Select an executable file.")
         stop_at = a.get("stop_at", "entry")
         if stop_at not in ("entry", "loader"):
             raise ValueError("stop_at must be entry or loader")
@@ -1803,17 +1828,13 @@ class Engine:
         config = options(a.get('inherit', False), a.get('environment'), a.get('cwd'))
         import shlex
         args = shlex.split(a["args_text"]) if "args_text" in a else a.get("args") or []
-        if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+        if not isinstance(args, list) or not all(isinstance(arg, str) and '\0' not in arg for arg in args):
             raise ValueError("target arguments must be a list of strings")
         profile = a.get("profile", "manual")
         if profile not in ("manual", "intercept"):
             raise ValueError("unknown launch profile")
-        self._launch_setup = launch_controls(a.get('setup', []), stop_at)
-        self.dbg.launch_stop = stop_at
-        self._launch_profile = profile
-        self.dbg.launch_options = config
-        self.program, self.program_args, self.attach_pid = path, args, None
-        self._launch(path, args)
+        setup = launch_controls(a.get('setup', []), stop_at)
+        self._launch(path, args, config=config, stop_at=stop_at, profile=profile, setup=setup)
 
     def _apply_launch_setup(self):
         if getattr(self, '_launch_profile', 'manual') == 'intercept':
@@ -1824,7 +1845,8 @@ class Engine:
                 if not ok:
                     break
         for key in getattr(self, '_launch_setup', []):
-            self._set_defense(key, True)
+            if key != 'pause_on_exit':
+                self._set_defense(key, True)
 
     def _reset_locations(self):
         self._search_last, self._search_hits, self._search_pos = None, [], 0
@@ -1833,7 +1855,7 @@ class Engine:
         self._string_scan = {}
 
     def _prepare_target_change(self):
-        self._save_session()
+        self._startup_error = None
         self._reset_locations()
         if hasattr(self, 'dbg') and self.dbg.run:
             investigation.checkpoint(self.dbg, self.tracer)
@@ -1860,18 +1882,15 @@ class Engine:
         try:
             pid = int(str(a.get("pid")), 0)
         except (ValueError, TypeError):
-            self._console("[attach] bad pid", error=True)
-            return
-        try:
-            self._ensure_host_platform()
-            self._prepare_target_change()
-            self.dbg.attach_pid(pid)
-            self.attach_pid = pid
-            self.program, self.program_args = None, []
-            self._console("attached to pid {}".format(pid))
-            self._emit_state()
-        except Exception as e:
-            self._console("attach failed: {}".format(e), error=True)
+            raise ValueError("Enter a valid process ID.")
+        self._ensure_host_platform()
+        self._save_session()
+        self.dbg.attach_pid(pid, before_replace=self._prepare_target_change)
+        self.attach_pid = pid
+        self.program, self.program_args = None, []
+        self._console("attached to pid {}".format(pid))
+        self._emit_state()
+        self.submit(self._extract_bin_strings, self.dbg.run.id)
 
     def _c_save_state(self, a):
         try:
@@ -2079,8 +2098,9 @@ Engine._COMMANDS = {
 }
 Engine._SYNC = {"complete", "list_processes", "resolve_address", "trace_export", 'analysis', 'defense', 'view_options', 'workspace', 'write_mem', 'write_reg'}
 Engine._SYNC.update(('instruction_trace', 'inspect_context', 'comment', 'restore_view'))
-Engine._SYNC.add('debug_child')
+Engine._SYNC.update(('debug_child', 'open_target', 'attach'))
 Engine._DEFENSE_TOGGLES = {
+    "pause_on_exit": Engine._t_pause_on_exit,
     "auto_clock": Engine._t_auto_clock,
     "anti_timing": Engine._t_anti_timing,
     "all_anti": Engine._t_all_anti,

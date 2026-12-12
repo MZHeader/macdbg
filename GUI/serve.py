@@ -36,9 +36,8 @@ def main() -> int:
     p.add_argument("args", nargs=argparse.REMAINDER)
     p.add_argument("--attach", type=int, default=None)
     p.add_argument("--stop-at", choices=("entry", "loader"), default="entry")
-    argv = [a for a in sys.argv[1:]
-            if not a.startswith(("-psn_", "-NS", "-Apple"))]
-    ns = p.parse_args(argv)
+    from macdbg.core.launch import gui_arguments
+    ns = p.parse_args(gui_arguments(sys.argv[1:]))
 
     from server.engine import Engine
     from server import httpd

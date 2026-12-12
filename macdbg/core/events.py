@@ -21,6 +21,23 @@ class StopEvent:
 class OutputEvent:
     text: str
     is_error: bool = False
+    process_id: int = 0
+
+
+def process_output(process, *, final=False):
+    """LLDB can coalesce several writes into one notification. Limit work
+    while running so a noisy target cannot starve interrupts or deadlines.
+    Drain all remaining text before reporting exit.
+    """
+    pid = process.GetProcessID()
+    for read, is_error in ((process.GetSTDOUT, False), (process.GetSTDERR, True)):
+        remaining = 256 * 1024
+        while final or remaining > 0:
+            chunk = read(16384)
+            if not chunk:
+                break
+            yield OutputEvent(chunk, is_error, pid)
+            remaining -= len(chunk)
 
 
 class EventPump:
@@ -53,12 +70,18 @@ class EventPump:
             observed_ns = time.monotonic_ns()
             if lldb.SBProcess.EventIsProcessEvent(event):
                 etype = event.GetType()
-                if etype & lldb.SBProcess.eBroadcastBitStateChanged:
-                    state = lldb.SBProcess.GetStateFromEvent(event)
+                proc = lldb.SBProcess.GetProcessFromEvent(event)
+                state = (lldb.SBProcess.GetStateFromEvent(event)
+                         if etype & lldb.SBProcess.eBroadcastBitStateChanged else None)
+                if proc and proc.IsValid() and (
+                        etype & (lldb.SBProcess.eBroadcastBitSTDOUT | lldb.SBProcess.eBroadcastBitSTDERR)
+                        or state in (lldb.eStateStopped, lldb.eStateExited, lldb.eStateCrashed)):
+                    for output in process_output(proc, final=state == lldb.eStateExited):
+                        self.on_output(output)
+                if state is not None:
                     if state == lldb.eStateStopped and lldb.SBProcess.GetRestartedFromEvent(event):
                         continue
                     desc = lldb.SBDebugger.StateAsCString(state)
-                    proc = lldb.SBProcess.GetProcessFromEvent(event)
                     process_id = (proc.GetProcessID()
                                   if proc and proc.IsValid() else 0)
                     stop_id = (proc.GetStopID()
@@ -71,13 +94,3 @@ class EventPump:
                         stop_id=stop_id,
                         observed_ns=observed_ns,
                     ))
-                elif etype & lldb.SBProcess.eBroadcastBitSTDOUT:
-                    proc = lldb.SBProcess.GetProcessFromEvent(event)
-                    chunk = proc.GetSTDOUT(4096)
-                    if chunk:
-                        self.on_output(OutputEvent(text=chunk))
-                elif etype & lldb.SBProcess.eBroadcastBitSTDERR:
-                    proc = lldb.SBProcess.GetProcessFromEvent(event)
-                    chunk = proc.GetSTDERR(4096)
-                    if chunk:
-                        self.on_output(OutputEvent(text=chunk, is_error=True))

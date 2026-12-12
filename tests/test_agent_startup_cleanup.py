@@ -15,6 +15,32 @@ from macdbg.agent import __main__ as agent_main
 
 
 class AgentStartupCleanupTests(unittest.TestCase):
+    def test_validate_inputs_before_launching_daemon(self):
+        cases = [
+            ("fixture", 0, 10, "PID"),
+            ("fixture", None, float("nan"), "boot-timeout"),
+            ("fixture", None, float("inf"), "boot-timeout"),
+            ("試" * 36, None, 10, "socket path"),
+        ]
+        with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp, mock.patch.object(
+                agent_main, "SESSIONS_ROOT", tmp), mock.patch.object(agent_main, "_cmd_start_locked") as launch:
+            for name, pid, timeout, message in cases:
+                args = SimpleNamespace(session=name, program=None, attach=pid, boot_timeout=timeout)
+                with self.subTest(message=message), contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(agent_main.cmd_start(args), 1)
+                    self.assertIn(message, json.loads(out.getvalue())["error"])
+            launch.assert_not_called()
+
+    def test_reused_session_directory_is_private(self):
+        with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp, mock.patch.object(
+                agent_main, "SESSIONS_ROOT", tmp), mock.patch.object(agent_main, "_cmd_start_locked", return_value=0):
+            path = Path(tmp) / "fixture"
+            path.mkdir()
+            path.chmod(0o755)
+            args = SimpleNamespace(session="fixture", program=None, attach=None)
+            self.assertEqual(agent_main.cmd_start(args), 0)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+
     def test_stop_cleans_stale_metadata_even_if_pid_has_been_reused(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(agent_main, "SESSIONS_ROOT", tmp):
             directory = Path(tmp, "stale")

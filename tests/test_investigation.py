@@ -10,6 +10,13 @@ from macdbg.core.trace_log import TraceLog
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_finder_arguments_preserve_target_options(self):
+        tail = ['--stop-at', 'loader', '/bin/fixture', '-AppleLanguages', '(en)',
+                '-NSFoo', 'YES', '-psn_12', 'two words']
+        self.assertEqual(launch.gui_arguments(['-psn_0_1', '-NSDocumentRevisionsDebugMode',
+                                               'YES'] + tail), tail)
+        self.assertEqual(launch.gui_arguments(tail[2:]), tail[2:])
+
     def test_launch_environment_and_explicit_override(self):
         with patch.dict(os.environ, {'DUMMY_PRIVATE_NAME':'test'}):
             self.assertNotIn('DUMMY_PRIVATE_NAME=test', launch.variables(launch.options()))

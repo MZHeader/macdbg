@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import errno
+import json
 import struct
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
@@ -548,12 +549,32 @@ SIGS: Dict[str, Tuple[str, Callable]] = {
 }
 
 
+# These calls can be very frequent in system frameworks. Collect them only
+# when requested. For named queries record the key, never the returned value.
+ENVIRONMENT_QUERIES = ('getenv', 'sysctlbyname', 'sysctl', 'uname', 'getppid', 'ptrace',
+                       'csops', 'task_get_exception_ports', 'IORegistryEntryCreateCFProperty',
+                       'CFLocaleCopyCurrent', 'CFLocaleCopyPreferredLanguages', 'CFTimeZoneCopySystem')
+
+
+def _query_formatter(name):
+    def describe(frame, process):
+        if name in ('getenv', 'sysctlbyname'):
+            key = _read_cstr(process, _reg(frame, 'x0'), cap=256)
+            return '{}({})'.format(name, json.dumps(key, ensure_ascii=False))
+        return name + ('()' if name == 'getppid' else '(…)')
+    return describe
+
+
+SIGS.update({name: (PROC, _query_formatter(name)) for name in ENVIRONMENT_QUERIES})
+
+
 class Tracer:
     PRESETS = {'file': ['open', 'read', 'write'],
                'network': [name for name, (category, _fmt) in SIGS.items() if category == NET] +
                           ['read', 'write', 'writev', 'close', 'dup', 'dup2'] + list(REGEX_HOOKS),
                'tls': sorted(TLS_WRITES | {'SSL_read', 'SSL_read_ex', 'SSLRead', 'crypto/tls.(*Conn).Read'}) + list(REGEX_HOOKS),
-               'process': ['system', 'execve', 'posix_spawn']}
+               'process': ['system', 'execve', 'posix_spawn'],
+               'environment': list(ENVIRONMENT_QUERIES)}
     RETURN_APIS = {'open', 'openat', 'close', 'read', 'pread', 'write', 'pwrite',
                   'connect', 'send', 'recv', 'sendto', 'recvfrom', 'socket',
                   'SSL_read', 'SSL_read_ex', 'SSLRead', 'SSL_write', 'SSL_write_ex'}
@@ -572,12 +593,14 @@ class Tracer:
         self.debugger = None
         self.hooks = None
         self.capture_returns = False
+        self.pause_on_query = False
         self.returns = None
         self.recovered = {}
         self.bindings = []
         self._binding_bps = {}
 
-    def configure(self, *, hooks=None, preset=None, hardware=False, returns=False, bindings=None):
+    def configure(self, *, hooks=None, preset=None, hardware=False, returns=False, bindings=None,
+                  pause_on_query=False):
         if self.enabled:
             raise ValueError('disable tracing before changing capture settings')
         if preset is not None:
@@ -588,7 +611,12 @@ class Tracer:
             if not isinstance(hooks, list) or not hooks or any(h not in SIGS and h not in REGEX_HOOKS for h in hooks):
                 raise ValueError('select one or more known API names')
             hooks = list(dict.fromkeys(hooks))
+        if not isinstance(pause_on_query, bool):
+            raise ValueError('pause_on_query must be a boolean')
+        if pause_on_query and not set(hooks or ()).intersection(ENVIRONMENT_QUERIES):
+            raise ValueError('Choose Environment queries or include a query in the custom API list.')
         self.hooks = hooks
+        self.pause_on_query = pause_on_query
         self.hardware = bool(hardware)
         self.capture_returns = bool(returns)
         if bindings is not None:
@@ -596,7 +624,7 @@ class Tracer:
             self.bindings = validate_bindings(self.debugger, bindings)
 
     def configuration(self):
-        from .breakpoints import hardware_breakpoint_capacity, hardware_usage
+        from .breakpoints import hardware_breakpoint_capacity, hardware_usage, hook_status
         try:
             budget = {'capacity': hardware_breakpoint_capacity(),
                       'used': hardware_usage(self.debugger.target) if self.debugger else 0,
@@ -604,10 +632,11 @@ class Tracer:
         except RuntimeError as error:
             budget = {'error': str(error)}
         return {'hooks': self.hooks, 'hardware': self.hardware, 'returns': self.capture_returns,
+                'pause_on_query': self.pause_on_query,
                 'presets': self.PRESETS, 'available': sorted(set(SIGS) | set(REGEX_HOOKS)), 'hardware_budget': budget,
                 'recovered_go_functions': {name: hex(addr) for name, addr in self.recovered.items()},
                 'bindings': self.bindings,
-                'active_hooks': [{'name': name, 'locations': self.debugger.target.FindBreakpointByID(bid).GetNumLocations()}
+                'active_hooks': [hook_status(self.debugger.target.FindBreakpointByID(bid), name)
                                  for bid, name in self._bp_to_name.items()] if self.debugger else [],
                 'coverage': 'API-entry observations, not proof of successful I/O. Missing caller stacks are retained. '
                             'Go crypto/tls and Rust rustls plaintext require resolvable writer symbols; stripped or inlined '
@@ -668,6 +697,8 @@ class Tracer:
         from .runtime_symbols import go_functions
         self.recovered = go_functions(target, set(SIGS))
         for name in (self.hooks if self.hooks is not None else SIGS):
+            if self.hooks is None and name in ENVIRONMENT_QUERIES:
+                continue
             if name in REGEX_HOOKS:
                 continue
             bp = self._create_breakpoint(target, ci, name)
@@ -681,7 +712,7 @@ class Tracer:
                 continue
             self._bp_ids.append(bp.GetID())
             self._bp_to_name[bp.GetID()] = name
-            if bp.GetNumLocations() > 0:
+            if bp.GetNumResolvedLocations() > 0:
                 resolved_now += 1
         for alias, (pattern, cat, fmt) in REGEX_HOOKS.items():
             if self.hooks is not None and alias not in self.hooks:
@@ -692,7 +723,7 @@ class Tracer:
             self._bp_ids.append(rbp.GetID())
             self._bp_to_name[rbp.GetID()] = alias
             self._regex_bps[rbp.GetID()] = (cat, fmt)
-            if rbp.GetNumLocations() > 0:
+            if rbp.GetNumResolvedLocations() > 0:
                 resolved_now += 1
         self.enabled = True
         for binding in self.bindings:
@@ -702,7 +733,7 @@ class Tracer:
             self._bp_to_name[bp.GetID()] = 'binding:' + binding['name']
             self._binding_bps[bp.GetID()] = dict(binding, hits=0)
             if self.hardware: self._hardware_bp_ids.add(bp.GetID())
-            resolved_now += bp.GetNumLocations() > 0
+            resolved_now += bp.GetNumResolvedLocations() > 0
         return (len(self._bp_ids), resolved_now)
 
     def retire_bindings(self):

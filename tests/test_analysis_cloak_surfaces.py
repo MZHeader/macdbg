@@ -237,6 +237,7 @@ def make_all_anti_engine(*, preenabled_direct=False):
 
     engine = Engine.__new__(Engine)
     engine.dbg = AllAntiDebugger(preenabled_direct=preenabled_direct)
+    engine.dbg.exit_watch = types.SimpleNamespace(enabled=False, status=lambda: {})
     engine.tracer = types.SimpleNamespace(hardware=False, hardware_bp_ids=set())
     engine._console = mock.Mock()
     return engine
@@ -258,6 +259,7 @@ def make_engine(*, enabled=False, safe=True, error=None):
         return run
 
     debugger = types.SimpleNamespace(
+        exit_watch=types.SimpleNamespace(enabled=False, status=lambda: {}),
         is_stopped_before_initializers=lambda: False,
         analysis_cloak=cloak,
         anti_ptrace_bp_id=1,

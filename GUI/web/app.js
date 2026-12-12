@@ -37,7 +37,10 @@
         body: JSON.stringify({ name: name, args: args || {} })
       });
       const result = await r.json();
-      if (!result.ok) { appendConsole(result.error || 'Command failed', true); workspace.toast(result.error || 'Command failed'); }
+      if (!result.ok && name !== 'open_target') {
+        appendConsole(result.error || 'Command failed', true);
+        workspace.toast(result.error || 'Command failed');
+      }
       return result;
     } catch (e) { appendConsole('Connection failed: ' + String(e), true); return { ok: false, error: String(e) }; }
   }
@@ -56,6 +59,7 @@
     activity?.update(traceRows, lastState?.analysis_events?.hits || []);
   }
   let lastState = null, previousLocation = null;
+  let stringRows = [];
   let selDisasm = null;   // address of the single-clicked disassembly line
   let traceRows = [];
   let traceBytes = 0;
@@ -83,6 +87,15 @@
         consoleSequence = m.id || consoleSequence;
         appendConsole(m.text, m.error); break;
       case 'console_snapshot': m.rows.forEach(dispatch); break;
+      case 'strings_snapshot':
+        if (m.run_id === lastState?.run_id) {
+          stringRows = m.rows;
+          if (!$('#tb-strings').classList.contains('hidden')) {
+            renderStrings(stringRows);
+            workspace.decorateTables();
+          }
+        }
+        break;
       case 'analysis_event': {
         const log = lastState?.analysis_events, r = m.record;
         if (log && r.epoch === log.epoch && r.n > log.total) {
@@ -100,7 +113,6 @@
       case 'scan': $('#cancel-scan').classList.toggle('hidden', !m.active); break;
       case 'trace_clear': clearTrace(); break;
       case 'running': onRunning(); break;
-      case 'meta': onMeta(m); break;
       case 'prompt': onPrompt(m); break;
       case 'ui': handleUiAction(m.action, m); break;
     }
@@ -110,6 +122,11 @@
   //  render: full state snapshot
   // ===========================================================================
   function onState(st) {
+    if (lastState?.run_id !== st.run_id) {
+      $('#goto').value = '';
+      stringRows = [];
+      renderStrings([]);
+    }
     if (lastState && (lastState.run_id !== st.run_id || lastState.thread_id !== st.thread_id || lastState.frame_index !== st.frame_index)) selDisasm = st.disasm_center ?? null;
     else if (st.disasm_center != null && (!lastState || st.disasm_center !== lastState.disasm_center)) selDisasm=st.disasm_center;
     else if (lastState && (lastState.stop_id !== st.stop_id || (lastState.disasm_center != null && st.disasm_center == null))) selDisasm=null;
@@ -122,20 +139,19 @@
     renderRegs(st);
     renderCallstack(st.backtrace || []);
     renderThreads(st.threads || []);
-    renderModules(st.modules || []);
-    renderStrings(st.strings || []);
+    if (!$('#tb-modules').classList.contains('hidden')) renderModules(st.modules || []);
     renderPatches(st.patches || []);
     renderTraceStatus(st.trace_status);
     renderAnalysis(st);
 
     const kind = st.process_state === 'stopped' ? 'paused' : (st.process_state || 'none');
-    setStatus(kind, st.modules);
+    setStatus(kind);
     $('#st-msg').textContent = window.MacdbgWorkspaceModel.stopSummary(st);
     $('#st-msg').title = st.stop?.text || '';
     // Snapshots identify the live target, including after Open/Attach changes.
     const mt = $('#menu-target');
-    if (st.modules && st.modules.length)
-      mt.textContent = String(st.modules[0][0] || '').split('/').pop() || '—';
+    mt.textContent = st.target?.split('/').pop() || '—';
+    mt.title = st.target || '';
     setup.refresh();
     workspace.onState(st);
   }
@@ -148,19 +164,20 @@
     $('#st-msg').title = '';
     setup.refresh();
     refreshActivity();
-    setStatus('running',lastState?.modules);
+    setStatus('running');
   }
-  function onMeta(m) { $('#menu-target').textContent = m.target ? m.target.split('/').pop() : (m.attach ? 'pid ' + m.attach : '—'); }
 
-  function setStatus(kind, modules) {
+  function setStatus(kind) {
     const pill = $('#state-pill'), bar = $('.statusbar'), msg = $('#st-msg');
     pill.className = 'pill pill-' + kind;
     bar.className = 'statusbar s-' + kind;
     pill.textContent = { none: 'No process', paused: 'Paused', running: 'Running', exited: 'Exited', crashed: 'Crashed', detached: 'Detached' }[kind] || kind;
     msg.textContent = { none: 'no process — open a target or attach', paused: 'paused', running: 'Showing the last stop', exited: 'process exited' }[kind] || kind;
 
-    const triple = (modules && modules[0] && modules[0][3]) || '';
-    $('#st-triple').textContent = triple;
+    $('#st-triple').textContent = lastState?.triple || '';
+    $('#goto').disabled = kind !== 'paused';
+    $('.tb[data-act="toggle_bp"]').disabled = kind !== 'paused';
+    $('#tb-tracer').disabled = kind !== 'paused';
     const pending = lastState && lastState.pending_decision;
     for (const action of ['cont', 'step_in', 'step_over', 'step_out']) {
       const button = $(`.tb[data-act="${action}"]`);
@@ -195,11 +212,17 @@
         + '</div>';
     }
     const el = $('#disasm');
-    el.innerHTML = html || '<div class="empty-note">no code — launch or attach to a target</div>';
+    const top = el.scrollTop, left = el.scrollLeft;
+    el.innerHTML = html || '<div class="empty-note">No instructions at this address.</div>';
+    if (keepScroll) {
+      el.scrollTop = top;
+      el.scrollLeft = left;
+      return;
+    }
     // center: on browse-center if set, else on pc
     let target = st.disasm_center != null ? el.querySelector(`.drow[data-addr="${st.disasm_center}"]`) : null;
     if (!target) target = el.querySelector('.drow.is-pc');
-    if (target && !keepScroll) target.scrollIntoView({ block: 'center' });
+    if (target) target.scrollIntoView({ block: 'center' });
   }
 
   // ---- registers + flags ---------------------------------------------------
@@ -304,10 +327,14 @@
   // ---- trace ---------------------------------------------------------------
   function renderTraceStatus(ts) {
     if (!ts) return;
-    $('#tracer-state').textContent = ts.on ? 'Stop trace' : 'Start trace';
-    $('#tb-tracer').setAttribute('aria-pressed',String(ts.on));
-    $('#tb-tracer').classList.toggle('active', !!ts.on);
-    $('#trace-info').textContent = `API events ${ts.on ? 'ON' : 'off'} · caller filter ${ts.scope} · returns ${ts.config?.returns ? 'on' : 'off'}`;
+    const active = ts.on && ['running','stopped'].includes(lastState.process_state);
+    $('#tracer-state').textContent = active ? 'Stop trace' : 'Start trace';
+    $('#tb-tracer').setAttribute('aria-pressed',String(active));
+    $('#tb-tracer').classList.toggle('active', !!active);
+    const hooks = ts.config?.active_hooks || [];
+    const resolved = hooks.filter(h => h.resolved > 0).length;
+    const status = active ? `${resolved}/${hooks.length} APIs resolved` : ts.on ? 'Trace ended' : 'Trace off';
+    $('#trace-info').textContent = `${status} · caller filter ${ts.scope} · returns ${ts.config?.returns ? 'on' : 'off'}`;
   }
   function addTrace(m) {
     if (traceEpoch !== m.epoch) { traceRows = []; traceBytes = 0; traceEpoch = m.epoch; }
@@ -631,15 +658,16 @@
     const modal = el('div', 'modal modal-launch');
     modal.innerHTML = '<div class="m-head">Launch target</div><div class="m-body">'
       + '<p class="mono">' + esc(path) + '</p>'
-      + '<label>Arguments<input class="m-input" id="launch-args" placeholder="Arguments, with quotes for spaces" /></label>'
-      + '<label>Working directory<input class="m-input" id="launch-cwd" placeholder="Default debugger directory"/></label>'
+      + '<label>Arguments<input class="m-input" id="launch-args" spellcheck="false" autocorrect="off" placeholder="Arguments, with quotes for spaces" /></label>'
+      + '<label>Working directory<input class="m-input" id="launch-cwd" spellcheck="false" autocorrect="off" placeholder="Default debugger directory"/></label>'
       + '<details><summary>Environment · minimal by default</summary>'
       + '<label><input type="checkbox" id="launch-inherit"/> Inherit debugger environment (may include secrets)</label>'
-      + '<label>Additional variables for this launch only<textarea id="launch-env" class="m-input" placeholder="NAME=value, one per line"></textarea></label>'
+      + '<label>Additional variables for this launch only<textarea id="launch-env" class="m-input" spellcheck="false" autocorrect="off" placeholder="NAME=value, one per line"></textarea></label>'
       + '<p class="m-hint" id="launch-names"></p><p class="m-hint">These controls do not isolate files or network traffic. Profiles omit variable values. Arguments and captured output are recorded.</p></details>'
       + '<label>First stop<select class="m-input" id="launch-stop"><option value="loader">Loader (early startup)</option><option value="entry">Program entry</option></select></label>'
       + '<label>Launch profile<select class="m-input" id="launch-profile"><option value="manual">Manual settings</option><option value="intercept">Defeat ptrace and prompt on execution</option></select></label>'
-      + '<p class="m-hint">Loader pauses before initializers. Program entry runs initializers first and pauses at the executable’s entry point.</p></div>';
+      + '<p class="m-hint">Loader pauses before initializers. Program entry runs them first. The target can access files and the network.</p>'
+      + '<div class="m-error" role="alert"></div></div>';
     const foot = el('div', 'm-foot');
     const cancel = el('button', 'btn', 'Cancel'); cancel.onclick = closeModal;
     const values = () => ({path,cwd:$('#launch-cwd').value,inherit:$('#launch-inherit').checked,environment:$('#launch-env').value,args_text:$('#launch-args').value,stop_at:$('#launch-stop').value,profile:$('#launch-profile').value,setup:selectedSetup});
@@ -649,11 +677,27 @@
       setup.open({draft:selectedSetup,stop:draft.stop_at,finish:keys=>openLaunch(path,{...draft,setup:keys}),cancel:()=>openLaunch(path,draft)});
     };
     const launch = el('button', 'btn primary', 'Launch');
-    launch.onclick = () => {
+    launch.onclick = async () => {
       const args = values();
       if(args.stop_at==='loader' && args.setup.includes('all_anti')) {workspace.toast('Choose Program entry or remove the visibility preset.');return;}
-      nextSetup=[];
-      closeModal(); cmd('open_target', args);
+      launch.textContent='Launching…';
+      modal.inert=true;
+      const result=await cmd('open_target', args);
+      if (result.ok) nextSetup=[];
+      if (!modal.isConnected) {
+        if (!result.ok) workspace.toast(result.error);
+        return;
+      }
+      modal.inert=false;
+      if (result.ok) {
+        closeModal();
+        workspace.showView('cpu');
+        workspace.recenter();
+      } else {
+        launch.textContent='Launch';
+        $('.m-error',modal).textContent=result.error;
+        launch.focus();
+      }
     };
     const save = el('button','btn','Save profile');
     save.onclick = () => workspace.saveLaunch(values());
@@ -1003,8 +1047,9 @@
     return r ? (r.note || '') : '';
   }
   async function editReg(name, val) {
+    const context = lastState;
     const v = await promptDialog({ title: 'Set ' + name, value: val, placeholder: 'new value (0x… or decimal)' });
-    if (v !== null && v.trim()) workspace.editRegisterValue(name,v.trim());
+    if (v !== null && v.trim()) workspace.editRegisterValue(name,v.trim(),context);
   }
 
   // ===========================================================================
@@ -1144,10 +1189,10 @@
       const foot = el('div', 'm-foot');
       const mk = (lbl, dec, cls) => { const b = el('button', 'btn ' + (cls || ''), lbl); b.onclick = () => { cmd('decide_exec', { decision: dec, token: m.token }); if (dec !== 'dump') closeModal(); }; return b; };
       foot.appendChild(inspectButton());
-      foot.appendChild(mk('Block', 'block', 'danger'));
+      foot.appendChild(mk('Block', 'block', 'primary'));
       foot.appendChild(mk(osa ? 'Dump content + raw' : 'Dump payload', 'dump'));
       foot.appendChild(mk(osa ? 'Fake success (empty result)' : 'Fake success', 'fake'));
-      foot.appendChild(mk('Allow (run)', 'allow', 'primary'));
+      foot.appendChild(mk('Allow (run)', 'allow', 'danger'));
       dlg.appendChild(foot);
       openModal(dlg, e => { if (e.key === 'Escape') { e.preventDefault(); closeModal(); } }, true);
     } else if (m.kind === 'fork') {
@@ -1284,7 +1329,15 @@
   }
   function updateAlerts(st) {
     const loader = st.process_state === 'stopped' && st.before_initializers;
-    const warning=(st.restart_warnings||[]).join(' ') || (st.simulation?'Network simulation active':'');
+    const exiting=st.process_state==='stopped' && st.stop?.reason==='before_exit';
+    const querying=st.process_state==='stopped' && st.stop?.reason==='environment_query';
+    const caller=(exiting || querying) && (st.stop.call_site || st.stop.caller);
+    $('#exit-caller').classList.toggle('hidden',!caller);
+    $('#exit-caller').textContent=querying ? 'Inspect query caller' : 'Inspect exit caller';
+    $('#exit-caller').onclick=caller ? ()=>cmd('follow_disasm',{addr:caller}) : null;
+    const notice=exiting || querying ? 'Paused before '+st.stop.symbol+'(). Continue lets the call proceed.' : '';
+    const warning=[notice, st.stop?.before_entry && exiting ? 'Program entry was never reached.' : '',
+      ...(st.restart_warnings||[]), st.simulation?'Network simulation active':''].filter(Boolean).join(' ');
     $('.analysis-strip').classList.toggle('hidden', !loader && !warning && !st.pending_decision);
     $('#loader-hint').classList.toggle('hidden', !loader);
     $('#continue-entry').classList.toggle('hidden', !loader);
@@ -1335,21 +1388,63 @@
     const budget = config.hardware_budget || {};
     content.innerHTML = `<p class="m-hint">Hardware sites: ${esc(budget.used || 0)} / ${esc(budget.capacity || '?')} used. Two slots are reserved for return/step observations. Disable tracing before changing configuration.</p>`
       + '<label class="m-hint">Caller filter<select class="m-input" id="trace-depth"><option value="1">Strict · direct caller</option><option value="5">Balanced · 5 frames</option><option value="32">Wide · 32 frames</option><option value="0">No caller filter</option></select></label>'
-      + '<label class="m-hint">Preset<select class="m-input" id="trace-preset"><option value="all">All APIs (software)</option>'+Object.keys(config.presets).map(k => `<option>${esc(k)}</option>`).join('')+'<option value="custom">Custom API list</option></select></label>'
+      + '<label class="m-hint">Preset<select class="m-input" id="trace-preset"></select></label>'
       + '<label class="m-hint">Exact API names, comma separated<input class="m-input" id="trace-hooks"></label>'
+      + '<div id="query-options"><label><input type="checkbox" id="pause-query"> Pause on environment queries called directly by the target</label></div>'
       + '<label><input type="checkbox" id="trace-hardware"> Hardware entry breakpoints</label><br>'
       + '<label><input type="checkbox" id="trace-returns"> Capture returns and read/decrypted buffers</label>'
       + '<p class="m-hint">Return hooks use hardware breakpoints. Unavailable captures are labelled on their entry event. Read buffers are capped at 256 KiB.</p>';
-    content.appendChild(el('p','m-hint',config.coverage || ''));
+    content.appendChild(traceText('p','m-hint',config.coverage || ''));
+    if (config.active_hooks?.length) {
+      const details = el('details','m-hint');
+      const incomplete = config.active_hooks.filter(h=>h.state!=='ready').length;
+      details.append(traceText('summary','', 'Hook locations · '+incomplete+' incomplete'),
+        traceText('pre','mono', config.active_hooks.map(h=>h.name+'  '+h.state+'  '+h.resolved+'/'+h.locations).join('\n')));
+      content.append(details);
+    }
     const dialog = analysisDialog('Trace configuration',content);
     const presets = $('#trace-preset'), hooks = $('#trace-hooks');
+    const labels = {file:'File I/O', network:'Network', tls:'TLS', process:'Process creation', environment:'Environment queries'};
+    presets.add(new Option('Standard APIs (software)', 'all'));
+    for (const key of Object.keys(config.presets)) presets.add(new Option(labels[key] || key, key));
+    presets.add(new Option('Custom API list', 'custom'));
     $('#trace-depth').value = String(lastState.trace_status.depth);
-    hooks.value = (config.hooks || []).join(', '); presets.value = config.hooks ? 'custom':'all';
+    hooks.value = (config.hooks || []).join(', ');
+    const hookNames = () => hooks.value.split(',').map(v=>v.trim()).filter(Boolean);
+    const pauseQuery = $('#pause-query');
+    pauseQuery.checked = config.pause_on_query;
+    const selectPreset = () => {
+      const names = hookNames();
+      $('#query-options').hidden = !names.some(n=>config.presets.environment.includes(n));
+      presets.value = names.length ? Object.keys(config.presets).find(key =>
+        config.presets[key].join(',') === names.join(',')) || 'custom' : 'all';
+    };
+    hooks.oninput = selectPreset;
+    selectPreset();
     $('#trace-hardware').checked = config.hardware; $('#trace-returns').checked = config.returns;
-    presets.onchange = () => { hooks.value = (config.presets[presets.value] || []).join(', '); };
+    presets.onchange = () => {
+      if (presets.value === 'custom') { hooks.focus(); return; }
+      if (presets.value === 'all') $('#trace-hardware').checked = false;
+      hooks.value = (config.presets[presets.value] || []).join(', ');
+      selectPreset();
+    };
     $('#trace-hardware').onchange = () => { if ($('#trace-hardware').checked && presets.value === 'all') { presets.value = 'file'; presets.onchange(); } };
-    const save = el('button','btn primary','Apply'); save.disabled = !!(lastState && lastState.trace_status.on);
-    save.onclick = async () => { const result = await analysis('tracer_config',{depth:Number($('#trace-depth').value),hooks:hooks.value.trim() ? hooks.value.split(',').map(v => v.trim()).filter(Boolean) : null, hardware:$('#trace-hardware').checked,returns:$('#trace-returns').checked}); if (result) closeModal(); };
+    if (lastState?.trace_status.on) {
+      content.querySelectorAll('input,select').forEach(field=>field.disabled=true);
+      return;
+    }
+    const save = el('button','btn primary','Apply');
+    save.onclick = async () => {
+      const names = hookNames(), hardware = $('#trace-hardware').checked;
+      if (!names.length && (hardware || presets.value==='custom')) {
+        workspace.toast('Choose a preset or enter API names.');
+        return;
+      }
+      const result = await analysis('tracer_config',{depth:Number($('#trace-depth').value),
+        pause_on_query:!$('#query-options').hidden && pauseQuery.checked,
+        hooks:names.length ? names : null, hardware,returns:$('#trace-returns').checked});
+      if (result) closeModal();
+    };
     dialog.foot.prepend(save);
   }
   function openIdentityProfile() {
@@ -1408,12 +1503,13 @@
     wireKeys();
     wireAnalysis();
     workspace = window.MacdbgWorkspace.create({cmd,cmdSync,copy,esc,hx,captureTool,restoreTool,analysis,analysisDialog,promptDialog,closeModal,
+      renderStrings:()=>renderStrings(stringRows),renderModules:()=>renderModules(lastState?.modules || []),
       state:()=>lastState,selected:()=>selDisasm,select:selectDisasm,doAct,editComment,findInMemory,focusGoto,
       openDefenses,chooseTarget,openLaunch,refreshActivity,refreshRegions,rebuildTrace,rawPalette:openLLDBPalette,
       recenter:()=>{const row=$('#disasm .drow[data-addr="'+(selDisasm==null?(lastState&&lastState.pc):selDisasm)+'"]');if(row&&row.offsetParent!==null)row.scrollIntoView({block:'center'});},
       setPins:pins=>{pinnedRegisters=pins;if(lastState)renderRegs(lastState);}});
     workspace.mount();
-    setStatus('none', null);
+    setStatus('none');
     connect();
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);

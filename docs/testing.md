@@ -15,6 +15,7 @@ export PYTHONPATH="$(xcrun lldb -P):$PWD"
 export MACDBG_STATE_DIR=/private/tmp/macdbg-tests
 export PYTHONDONTWRITEBYTECODE=1
 /usr/bin/python3 -m unittest discover -s tests -t . -v
+node tests/test_workspace_model.js
 ```
 
 Integration tests start and stop their own LLDB sessions. The workflow tests cover classic exec decisions, early initializers, process states, persistence, navigation, HTTP credentials, and interposer semantics. Existing integration modules cover cloak identity and integrity, automatic clocks, timing rules, OSA execution, and framework interactions.
@@ -24,6 +25,29 @@ The historical-debugging tests are `tests.integration.test_instruction_trace` an
 For builds outside the checkout, use `make -C tests/integration BUILD=/private/tmp/macdbg-check/build` and set `MACDBG_FIXTURE_DIR=/private/tmp/macdbg-check/build` when running tests. Keep `MACDBG_STATE_DIR` in the same disposable tree. Close native windows and stop test sessions before removing it.
 
 `tests.test_http_capture` and `tests.test_network_capture` cover HTTP framing, payload limits, binary/form/JSON/multipart bodies, missing memory, socket/TLS lifecycle, and nested write observations. `tests.integration.test_http_capture` uses the ARM64 `http_fixture` and a loopback server to verify POST headers/body bytes through Foundation, separate upload data, unchanged body streams, split socket writes, and HTTPS. The HTTPS case creates a temporary test certificate; only that fixture's loopback HTTPS mode accepts its self-signed certificate. All server, certificate and session resources are cleaned by the tests.
+
+## Analyst workflow checks
+
+See [Investigating early exits and environment checks](analysis-stops.md) for GUI controls, coverage limits and the research review. Run `tests.integration.test_analysis_stops` with the fixture setup above. It exercises a constructor exit, normal return, explicit and immediate exits, restart, caller capture, coexistence with user breakpoints, query filtering and evidence export.
+
+The [December 2026 review](review-2026-12-12.md) records the observed failures, checks and timing measurements.
+
+Use the ARM64 `workflow_fixture` in a fresh state directory. Keep the same `MACDBG_STATE_DIR` across launches when checking persistence. Node is only needed to test the frontend model.
+
+| Exercise | Expected evidence |
+| --- | --- |
+| Launch with `io`, go to `workflow_marker`, press F2, quit, reopen and press F9 | The saved breakpoint stops at the marker. Another F9 shows exit code 0. **View console** shows `WORKFLOW_COMPLETE`. |
+| Launch with `exec` and select **Intercept execution** and **Prompt on execution** under **Analysis Setup → Processes** | **Inspect caller** selects the call instruction when verified. **Review decision → Block** records a blocked `printf` in Activity. The target returns 255. The command text appears as evidence even when blocked. |
+| Launch with `output` and continue | The run's console log contains 131,072 consecutive As followed by `END-OF-FIXTURE`. The agent and GUI tests verify the full sequence. |
+| Launch with `queries` and add `MACDBG_FIXTURE_KEY=benign-marker` under Environment | In **API Trace → Configure**, apply **Environment queries**, start tracing and continue. Check for the key name, `uname`, `getppid`, and a named system query. The target prints `QUERIES_COMPLETE`. Frameworks can generate additional calls. |
+
+The environment preset records entries only. Check **Configure → Hook locations** while tracing. A resolved symbol can have several locations. A zero count means that hook currently has no resolved location. The default trace omits these frequently called APIs. The preset does not collect the string returned by `getenv`. Other captures, console output, and command arguments may contain sensitive data.
+
+### Interpreting coverage
+
+- [MITRE's debugger detection guidance](https://attack.mitre.org/detectionstrategies/DET0371/) and [system check guidance](https://attack.mitre.org/detectionstrategies/DET0168/) motivate checking the order and caller of queries. Ordinary frameworks make many of the same requests. Correlate calls with a later branch, exit or process decision before inferring intent.
+- [Unit 42's XCSSET analysis](https://unit42.paloaltonetworks.com/xcsset-v40-malware-analysis/) describes compiled scripts and environment checks. Test these areas separately with `test_script_exec`, `test_framework_interop` and the query fixture. The tests establish behavior on those fixtures only. A reconstructed script can omit details. Preserve the original captured bytes.
+- [Microsoft's macOS ClickFix analysis](https://www.microsoft.com/en-us/security/blog/2026/08/05/macos-clickfix-campaign-learned-hide/) documents server-side filtering before local execution. A trace of a launched binary cannot establish what an earlier browser session received. macdbg also cannot establish the absence of checks in unobserved children, earlier initializers or code outside the selected hooks.
 
 ## Go and Rust network regression tests
 

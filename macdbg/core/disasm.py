@@ -172,16 +172,37 @@ def _annotate_pairs(rows: List[DisasmRow], read_mem, target: lldb.SBTarget) -> N
 def disasm_around(target: lldb.SBTarget, pc: int, count: int = 512,
                   read_mem: Optional[Callable[[int, int], bytes]] = None,
                   center: Optional[int] = None,
-                  frame: Optional["lldb.SBFrame"] = None) -> List[DisasmRow]:
+                  frame: Optional["lldb.SBFrame"] = None,
+                  bounds: Optional[tuple] = None) -> List[DisasmRow]:
     """Disassemble `count` instructions around `center` (default `pc`). `pc`
     marks the pc row when it falls in range. With `frame`, a conditional branch
     at pc is colored green (taken) or red (not taken)."""
-    if not target or not target.IsValid() or pc == 0:
+    if not target or not target.IsValid() or count <= 0:
         return []
     anchor = center if center is not None else pc
-    start = max(0, anchor - count * 2)
-    addr = lldb.SBAddress(start, target)
-    insns = target.ReadInstructions(addr, count)
+    if not 0 < anchor < 1 << 64 or anchor % 4:
+        return []
+    # Count in ARM64 instructions. A window straddling an unmapped page can
+    # make ReadInstructions fail entirely, and adjacent sections can be data.
+    lo, hi = bounds or (0, 1 << 64)
+    section = target.ResolveLoadAddress(anchor).GetSection()
+    if section.IsValid():
+        base = section.GetLoadAddress(target)
+        lo, hi = max(lo, base), min(hi, base + section.GetByteSize())
+    else:
+        region = lldb.SBMemoryRegionInfo()
+        if target.GetProcess().GetMemoryRegionInfo(anchor, region).Success():
+            if not region.IsMapped():
+                return []
+            lo, hi = max(lo, region.GetRegionBase()), min(hi, region.GetRegionEnd())
+    lo, hi = (lo + 3) & ~3, hi & ~3
+    if not lo <= anchor < hi:
+        return []
+    count = min(count, (hi - lo) // 4)
+    start = max(lo, min(anchor - (count // 2) * 4, hi - count * 4))
+    insns = target.ReadInstructions(lldb.SBAddress(start, target), count)
+    if not insns.GetSize() and count > 1:
+        insns = target.ReadInstructions(lldb.SBAddress(anchor, target), 1)
     out: List[DisasmRow] = []
     for i in range(insns.GetSize()):
         insn = insns.GetInstructionAtIndex(i)
@@ -208,10 +229,11 @@ def disasm_around(target: lldb.SBTarget, pc: int, count: int = 512,
 def _mark_function_heads(rows: List[DisasmRow], target: lldb.SBTarget) -> None:
     """Set `function_head` on the first row of each function, using the
     function or symbol name (the synthetic name for stripped code)."""
-    if not rows:
-        return
     prev_name = None
+    function_end = 0
     for r in rows:
+        if r.addr < function_end:
+            continue
         sb = target.ResolveLoadAddress(r.addr)
         if not sb.IsValid():
             continue
@@ -221,6 +243,13 @@ def _mark_function_heads(rows: List[DisasmRow], target: lldb.SBTarget) -> None:
         if fn.IsValid() and fn.GetName():
             name = fn.GetName()
             start = fn.GetStartAddress().GetLoadAddress(target)
+            # Rows are in address order. Resolve one contiguous debug range
+            # once per window. Keep looking up disjoint ranges and symbols
+            # individually because they may contain other function starts.
+            if hasattr(fn, 'GetRanges') and fn.GetRanges().GetSize() == 1:
+                end = fn.GetEndAddress().GetLoadAddress(target)
+                if start <= r.addr < end < lldb.LLDB_INVALID_ADDRESS:
+                    function_end = end
         else:
             sym = sb.GetSymbol()
             if sym.IsValid() and sym.GetName():

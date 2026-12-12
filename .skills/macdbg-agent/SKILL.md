@@ -7,7 +7,8 @@ description: Drive macdbg through agent.sh to launch or attach to macOS processe
 
 Run `./agent.sh` from the macdbg checkout. It starts a headless LLDB daemon;
 subsequent commands address that session by name. No GUI or MCP server is needed.
-Requires macOS and Xcode command-line tools (`xcrun lldb -P` must work).
+Requires Apple Silicon, an ARM64 executable and Xcode command-line tools
+(`xcrun lldb -P` must work). LLDB must select an ARM64 slice of a universal binary.
 Use the host or guest authorized for the target. `exec_sandbox` intercepts calls;
 it does not isolate filesystem or network access.
 
@@ -25,6 +26,9 @@ it does not isolate filesystem or network access.
 sessions from old records. `logs` prints plain text. Other commands return JSON objects.
 Choose an unused session name. Start returns `session`, daemon `pid`, and `boot`;
 check `ok` and `boot.event` before proceeding. A normal launch stops at entry.
+For a target that exits early, put `--pause-on-exit` before the executable.
+Check `boot.stop.reason` for `before_exit` before assuming main was reached.
+See [Inspection stops](references/commands.md#inspection-stops) for retained frames and query pauses.
 For checks in constructors, use `start --stop-at loader --session inspect /path/to/program`.
 This stops before initializers; arm `anti_ptrace` or
 `exec_sandbox` before continuing. `status.before_initializers` confirms the
@@ -73,8 +77,9 @@ Read the relevant reference before using its mode:
 | `event:exited` | Read `exit.code` and `console`; the daemon remains alive until stopped. |
 | `event:terminated` | Read `lldb_state` and `console`; the process crashed, detached, or became invalid. |
 
-`status` reports `process_state`, `pc`, `pending_decision`, and `defenses`.
-It does not resume execution. To pause a running target:
+`status` reports `process_state`, `pc`, `pending_decision` and `defenses`.
+While `awaiting_event` is true, the PC is unavailable and readiness checks
+are deferred. Recheck them at the next stop. To pause a running target:
 
 ```sh
 ./agent.sh cmd inspect interrupt

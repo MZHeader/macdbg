@@ -27,14 +27,14 @@
         detail.textContent = 'Select an event to inspect its evidence.';
         return;
       }
-      const r = entry.record, address = r.caller || r.pc;
+      const r = entry.record, address = r.call_site || r.caller || r.pc;
       const fields = [
         ['Outcome', outcome(r)], ['Source', entry.source],
         ['PID / TID', [r.pid ?? '—', r.tid ?? '—'].join(' / ')], ['Command', r.command],
         ['Decision', r.decision], ['Caller', r.caller_module], ['Payload', r.raw_path || r.dump_path],
         ['Readable content', r.content_path]
       ];
-      if (address) fields.push([r.caller ? 'Caller address' : 'PC', typeof address === 'number' ? '0x'+address.toString(16) : address]);
+      if (address) fields.push([r.call_site ? 'Call site' : r.caller ? 'Caller address' : 'PC', typeof address === 'number' ? '0x'+address.toString(16) : address]);
       fields.push(['Time (UTC)',r.timestamp]);
       const visible = fields.filter(([,value]) => value != null);
       detail.innerHTML = '<h3>'+esc(r.call)+'</h3><dl>'+visible.map(([k,v]) => '<dt>'+esc(k)+'</dt><dd>'+esc(v)+'</dd>').join('')+'</dl>';
@@ -50,6 +50,14 @@
         const button = document.createElement('button');
         button.className = 'btn'; button.textContent = 'Trace details'; button.onclick = () => inspectTrace(r);
         detail.append(button);
+      }
+      if (r.exit_frames?.length) {
+        const stack=document.createElement('details'), heading=document.createElement('summary');
+        heading.textContent='Call stack before exit';
+        const frames=document.createElement('pre');
+        frames.textContent=r.exit_frames.map(f=>[f.pc,f.module,f.function].join('  ')).join('\n');
+        stack.append(heading,frames);
+        detail.append(stack);
       }
       const raw = document.createElement('details'), title = document.createElement('summary');
       title.textContent = 'Record fields'; raw.append(title);
@@ -108,7 +116,7 @@
       if (!row) return;
       const index = Number(row.dataset.index), r = entries[index].record;
       if (e.key === 'Enter' && (r.caller || r.pc)) {
-        e.preventDefault(); e.stopPropagation(); follow(r.caller || r.pc,r.pid);
+        e.preventDefault(); e.stopPropagation(); follow(r.call_site || r.caller || r.pc,r.pid);
       } else if (['ArrowUp','ArrowDown'].includes(e.key)) {
         e.preventDefault(); list.rows[index+(e.key==='ArrowUp'?-1:1)]?.querySelector('button')?.focus();
       }

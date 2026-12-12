@@ -487,8 +487,7 @@ def _browser_open(url: str):
 
 def main() -> int:
     global _URL, _BACKEND
-    args = [a for a in sys.argv[1:] if not a.startswith(("-psn_", "-NS", "-Apple"))]
-    be, port = _start_backend(args)
+    be, port = _start_backend(sys.argv[1:])
     _BACKEND = be
     if not port:
         sys.stderr.write("macdbg backend failed to start.\n")

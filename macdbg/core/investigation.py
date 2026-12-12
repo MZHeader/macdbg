@@ -158,13 +158,13 @@ class Run:
             save_json(self.directory / 'analyst-notes.json', notes(dbg))
         save_json(self.directory / 'sample.json', self.info)
 
-    def console(self, text):
+    def console(self, text, *, stream=False):
         with self.lock:
             try:
-                with (self.directory / 'console.log').open('a', encoding='utf-8', errors='replace') as stream:
-                    stream.write(text)
-                    if not text.endswith('\n'):
-                        stream.write('\n')
+                with (self.directory / 'console.log').open('a', encoding='utf-8', errors='replace') as output:
+                    output.write(text)
+                    if not stream and not text.endswith('\n'):
+                        output.write('\n')
             except OSError as error:
                 self.error = str(error)
 
@@ -290,11 +290,39 @@ def compare(left, right, offset=0):
                         for k in keys[offset:offset+200]]}
 
 
+def record_exit(dbg, tracer, *, during_launch=False):
+    """Save the observed outcome even when launch ended before event delivery."""
+    process = dbg.process
+    if not process or not process.IsValid():
+        return {'text': 'process exited.'}
+    code, description = process.GetExitStatus(), process.GetExitDescription() or ''
+    suffix = ' ({})'.format(description) if description else ''
+    text = 'process exited with code {}{}.'.format(code, suffix)
+    run = dbg.run
+    result = {'code': code, 'description': description, 'text': text}
+    if not run or run.info['pid'] != process.GetProcessID():
+        return result
+    if 'exited_before_entry' not in run.info:
+        early = bool((during_launch and dbg.launch_stop == 'entry') or dbg.entry_plan.bp
+                     or (dbg.exit_watch.hit or {}).get('before_entry'))
+        run.info.update(ended=now(), exit_code=code, exit_description=description, exited_before_entry=early)
+        try:
+            dbg.record_event('RUN', text, exit_code=code, exited_before_entry=early)
+            checkpoint(dbg, tracer)
+        except OSError as error:
+            # Disk failures must not prevent delivery of the terminal event.
+            run.error = str(error)
+    result.update(run_id=run.id, exited_before_entry=run.info.get('exited_before_entry', False))
+    return result
+
+
 def checkpoint(dbg, tracer):
     if dbg.run:
         from lldb import eStateExited
         changes = {'tracing': tracer.enabled, 'trace_hooks': tracer.hooks,
                    'capture_returns': tracer.capture_returns,
+                   'pause_on_query': tracer.pause_on_query,
+                   'exit_watch': dbg.exit_watch.status(),
                    'simulation_active': dbg.offline_network.enabled,
                    'memory_monitor': dbg.memory_analysis.enabled,
                    'last_scan': {k:v for k,v in dbg.last_scan.items() if k != 'hits'},

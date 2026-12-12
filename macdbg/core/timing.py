@@ -322,8 +322,8 @@ class TimingDefense:
                     raise RuntimeError(self.last_error) from error
         return messages, matched and not foreign
 
-    def status(self):
-        ok, error = self.validate()
+    def status(self, *, validate=True):
+        ok, error = self.validate() if validate else (False, self.last_error)
         return {"enabled": self.enabled, "safe": self.enabled and ok,
                 "error": self.last_error if ok else error,
                 "armed": len(self._hooks), "hits": dict(self.hits),
