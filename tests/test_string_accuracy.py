@@ -18,6 +18,23 @@ def live(parts, encoding):
 
 
 class StringAccuracyTests(unittest.TestCase):
+    def test_filtered_image_pages_keep_original_addresses_across_sections(self):
+        from macdbg.core.debugger import Debugger
+        d = Debugger.__new__(Debugger)
+        d.target = Mock()
+        image = d.target.FindModule.return_value
+        image.GetNumSections.return_value = 2
+        image.GetSectionAtIndex.side_effect = lambda n: n
+        sections = [[(BASE, 'Façade', 'utf8'), (BASE+10, 'other', 'ASCII')],
+                    [(BASE+16, 'FAÇADE two', 'utf16'), (BASE+40, 'façade three', 'utf8')]]
+        d._image_strings_in = lambda index, _: iter(sections[index])
+        self.assertEqual(d.extract_strings(offset=1, limit=1, query='façade', with_encoding=True),
+                         [sections[1][0]])
+        self.assertEqual(d.extract_strings(offset=2, limit=5, query='FAÇADE'),
+                         [(BASE+40, 'façade three')])
+        self.assertEqual(d.extract_strings(offset=4), [])
+        self.assertEqual(len(d.extract_strings()), 4)
+
     def test_binary_neighbors_and_multibyte_offsets(self):
         words = ['☀ München', '東京-😀-終', 'After']
         data = b'\xff' + b'\0\x80'.join(s.encode() for s in words) + b'\0'

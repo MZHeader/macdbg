@@ -26,6 +26,12 @@ For builds outside the checkout, use `make -C tests/integration BUILD=/private/t
 
 `tests.test_http_capture` and `tests.test_network_capture` cover HTTP framing, payload limits, binary/form/JSON/multipart bodies, missing memory, socket/TLS lifecycle, and nested write observations. `tests.integration.test_http_capture` uses the ARM64 `http_fixture` and a loopback server to verify POST headers/body bytes through Foundation, separate upload data, unchanged body streams, split socket writes, and HTTPS. The HTTPS case creates a temporary test certificate; only that fixture's loopback HTTPS mode accepts its self-signed certificate. All server, certificate and session resources are cleaned by the tests.
 
+## LLDB parity
+
+Run `/usr/bin/python3 -m unittest -v tests.integration.test_lldb_parity` after building the fixtures. The tests compare registers, memory and image addresses at the same stop. `transfer_fixture` checks acquire/release and SIMD transfers against LLDB memory reads before and after each step. `dispatch_fixture` calls two arithmetic functions through one indirect call site. It omits local symbols and function starts to exercise stepping when LLDB cannot unwind the caller.
+
+In API Trace, **Possible gaps** identifies stops where another thread was at a trace site without a confirmed LLDB hit. The details and JSONL record include that thread's ID and PC. It does not add an entry to the trace. **Configure → Hook locations** shows LLDB's breakpoint counts before caller filtering.
+
 ## Analyst workflow checks
 
 See [Investigating early exits and environment checks](analysis-stops.md) for GUI controls, coverage limits and the research review. Run `tests.integration.test_analysis_stops` with the fixture setup above. It exercises a constructor exit, normal return, explicit and immediate exits, restart, caller capture, coexistence with user breakpoints, query filtering and evidence export.
@@ -73,7 +79,9 @@ export PYTHONPATH="$(xcrun lldb -P):$PWD"
   tests.integration.test_environment_tools -v
 ```
 
-The language suite checks full file paths longer than 256 bytes, HTTP and HTTPS request headers/body bytes, HTTP response bytes with return capture, exact-domain HTTP/HTTPS simulation, and rejection of an untrusted responder certificate. It verifies the server's actual received bytes and checks that one request produces one assembled request record, including when return capture is enabled. Language tests skip when their fixture environment variables are absent. The environment suite also checks invalid TLS configuration rollback and shutdown with a stalled TLS handshake.
+The language suite checks long file paths, HTTP and HTTPS headers and bodies, response bytes, exact-domain simulation and rejection of an untrusted responder certificate. Language tests skip when their fixture environment variables are absent. The environment suite also checks invalid TLS configuration rollback and shutdown with a stalled TLS handshake.
+
+For loopback tests, the server must receive exactly one request with the expected path and body. Go can re-enter its TLS writer before that request completes. The Go TLS tests check the distinct entry stops against LLDB's hit count and verify the payload at each entry. A return event must never duplicate the outbound record.
 
 The 2026-10-27 review used ARM64 macOS 27.0.1, Go 1.27.3, Rust 1.98.1, reqwest 0.12.28 and rustls 0.23.46. It found and fixed missing Go file events when LLDB could not unwind libc trampolines, missing Rust plaintext at demangled/vectored writer symbols, duplicate outbound requests on return events, and 256-byte pathname truncation. The HTTPS responder was added in that review.
 

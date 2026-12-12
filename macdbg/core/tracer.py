@@ -631,13 +631,18 @@ class Tracer:
                       'reserved': 2}
         except RuntimeError as error:
             budget = {'error': str(error)}
+        active = []
+        if self.debugger:
+            for bid, name in self._bp_to_name.items():
+                bp = self.debugger.target.FindBreakpointByID(bid)
+                active.append({**hook_status(bp, name),
+                               'lldb_hits': bp.GetHitCount() if bp.IsValid() else None})
         return {'hooks': self.hooks, 'hardware': self.hardware, 'returns': self.capture_returns,
                 'pause_on_query': self.pause_on_query,
                 'presets': self.PRESETS, 'available': sorted(set(SIGS) | set(REGEX_HOOKS)), 'hardware_budget': budget,
                 'recovered_go_functions': {name: hex(addr) for name, addr in self.recovered.items()},
                 'bindings': self.bindings,
-                'active_hooks': [hook_status(self.debugger.target.FindBreakpointByID(bid), name)
-                                 for bid, name in self._bp_to_name.items()] if self.debugger else [],
+                'active_hooks': active,
                 'coverage': 'API-entry observations, not proof of successful I/O. Missing caller stacks are retained. '
                             'Go crypto/tls and Rust rustls plaintext require resolvable writer symbols; stripped or inlined '
                             'functions may be unavailable. HTTP/2 is not decoded. Incoming buffers require return capture; '
@@ -777,14 +782,18 @@ class Tracer:
         hits = []
         for observation in self.returns.consume(thread):
             entry = observation['payload']
+            # A coroutine can resume on a different OS thread. Its arguments
+            # belong to the entry, but the return event belongs to this stop.
+            details = {**entry['details'], 'phase': 'return', 'invocation': observation['invocation']}
+            if details.get('tid') != thread.GetThreadID():
+                details.update(entry_tid=details.get('tid'), tid=thread.GetThreadID())
             if entry.get('binding'):
                 binding = entry['binding']
                 frame = thread.GetFrameAtIndex(0)
                 size = _reg(frame, binding['result_register'])
                 success = (not binding.get('success_register') or
                            _reg(frame, binding['success_register']) == binding['success_value'])
-                details = {**entry['details'], 'phase': 'return', 'invocation': observation['invocation'],
-                           'return_value': size, 'direction': 'inbound', 'binding': binding['name']}
+                details.update(return_value=size, direction='inbound', binding=binding['name'])
                 if binding['kind'] == 'borrow':
                     result = self.debugger.read_memory(entry['result_buffer'], 16)
                     pointer, size = struct.unpack('<QQ', result) if len(result) == 16 else (0, 0)
@@ -807,8 +816,7 @@ class Tracer:
             self.network.lifecycle(process.GetProcessID(), name, args, value)
             if entry.get('metadata_only'):
                 continue
-            details = {**entry['details'], 'phase':'return', 'invocation':observation['invocation'],
-                       'return_value':value, 'return_register':hex(raw)}
+            details.update(return_value=value, return_register=hex(raw))
             if value == -1 and not name.startswith('SSL'):
                 details['errno'] = self.debugger.analysis_cloak._read_errno(thread, lldb)
                 if details['errno'] in errno.errorcode:

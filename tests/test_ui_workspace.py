@@ -10,6 +10,39 @@ from unittest import mock
 
 
 class WorkspaceUnitTests(unittest.TestCase):
+    def test_image_pagination_marks_only_real_overflow_and_ignores_stale_runs(self):
+        from GUI.server.engine import Engine
+        engine = Engine.__new__(Engine)
+        engine.dbg = mock.Mock()
+        engine.dbg.run.id = 'current'
+        engine._strings_live, engine._string_scan = [], {}
+        engine._emit = mock.Mock()
+        rows = [(0x10000 + i*8, f'row {i}', 'ASCII') for i in range(4001)]
+        engine.dbg.extract_strings.return_value = rows
+        engine._extract_bin_strings('current')
+        page = engine._strings_snapshot()
+        self.assertEqual(len(page['rows']), 4000)
+        self.assertEqual(page['image_page']['next'], 4000)
+        engine.dbg.extract_strings.return_value = rows[4000:]
+        engine._c_image_strings({'run_id': 'current', 'offset': 4000})
+        page = engine._strings_snapshot()
+        self.assertEqual(page['image_page']['previous'], 0)
+        self.assertIsNone(page['image_page']['next'])
+        self.assertEqual(page['rows'][0][3], 'row 4000')
+        engine._c_image_strings({'run_id': 'old', 'offset': 0})
+        self.assertEqual(engine._strings_snapshot(), page)
+        engine.dbg.extract_strings.return_value = rows[:4000]
+        engine._extract_bin_strings('current')
+        self.assertIsNone(engine._strings_snapshot()['image_page']['next'])
+        engine._reset_locations()
+        engine.dbg.run.id = 'replacement'
+        engine._extract_bin_strings('current')
+        self.assertEqual(engine._strings_snapshot()['rows'], [])
+        self.assertEqual(engine._strings_snapshot()['image_page'], {})
+        engine.dbg.extract_strings.return_value = [(0x810000, 'row 0', 'ASCII')]
+        engine._extract_bin_strings('replacement')
+        self.assertEqual(engine._strings_snapshot()['rows'][0][1], '0x810000')
+
     def test_find_distinguishes_literal_text_from_hex(self):
         from GUI.server.engine import Engine
         for query, expected in [('a', b'a'), ('ab', b'ab'), ('TeXT:ab cd', b'ab cd'),
@@ -81,6 +114,34 @@ class WorkspaceUnitTests(unittest.TestCase):
         self.assertIn('fd (w0) = 0xffffffff (-1)', lines)
         self.assertIn('buffer (x1) = 0x20000 buffer', lines)
         self.assertIn('length (x2) = 0x30000', lines)
+
+    def test_signed_branch_keeps_raw_value_and_links_only_to_lldb_code(self):
+        d = mock.Mock()
+        d.process.GetState.return_value = lldb.eStateStopped
+        d.process.FixAddress.return_value = 0x100000100
+        section = d.target.ResolveLoadAddress.return_value.GetSection.return_value
+        section.GetSectionType.return_value = lldb.eSectionTypeCode
+        frame = d.frame.return_value
+        frame.GetPC.return_value = 0x1000
+        frame.GetFrameID.return_value = 0
+        raw = 0xf321000100000100
+        frame.FindRegister.return_value.GetValueAsUnsigned.return_value = raw
+        nav = CodeNavigation(d)
+        nav.preview = mock.Mock(return_value='')
+        row = dict(addr=0x1000, mn='blraa', ops='x8, x9', comment='')
+        nav.instructions = mock.Mock(return_value=[row])
+        info = nav.info(0x1000)
+        self.assertIn(hex(raw), info['lines'][0])
+        self.assertEqual(info['links'][0]['addr'], '0x100000100')
+        self.assertEqual(info['target_register'], 'x8')
+        self.assertFalse(nav.observed)
+        row.update(mn='retab', ops='')
+        self.assertEqual(nav.info(0x1000)['target_register'], 'lr')
+        section.GetSectionType.return_value = lldb.eSectionTypeData
+        self.assertFalse(nav.info(0x1000)['links'])
+        d.process.FixAddress = None
+        self.assertFalse(nav.info(0x1000)['links'])
+        self.assertFalse(nav.info(0x1000, allow_live=False)['links'])
 
     def test_short_reads_and_unavailable_registers_are_not_values(self):
         debugger = mock.Mock()

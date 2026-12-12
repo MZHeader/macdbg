@@ -140,7 +140,15 @@
             <div class="table-wrap scroll hidden" id="tb-callstack" data-pane="callstack"><table class="grid" id="cs-table"></table></div>
             <div class="table-wrap scroll hidden" id="tb-threads" data-pane="threads"><table class="grid" id="th-table"></table></div>
             <div class="table-wrap scroll hidden" id="tb-modules" data-pane="modules"><table class="grid" id="mod-table"></table></div>
-            <div class="table-wrap scroll hidden" id="tb-strings" data-pane="strings"><div class="view-toolbar"><select id="string-encoding" aria-label="Live string encoding"><option value="utf8">UTF-8</option><option value="utf16">UTF-16 LE</option><option value="both">Both encodings</option></select><button class="mini" id="strings-rescan">Search process strings</button><span class="m-hint" id="scan-coverage"></span></div><table class="grid" id="str-table"></table></div>
+            <div class="table-wrap scroll hidden" id="tb-strings" data-pane="strings"><div class="view-toolbar"><select id="string-encoding" aria-label="Live string encoding"><option value="utf8">UTF-8</option><option value="utf16">UTF-16 LE</option><option value="both">Both encodings</option></select><button class="mini" id="strings-rescan">Search process strings</button><span class="m-hint" id="scan-coverage"></span></div>
+              <div id="image-pages" class="view-toolbar hidden">
+                <span class="m-hint" id="image-range"></span>
+                <button class="mini" id="image-prev">Previous</button>
+                <button class="mini" id="image-next">Next</button>
+                <button class="mini" id="image-find">Search all image strings</button>
+                <button class="mini" id="image-reset">Clear search</button>
+              </div>
+              <table class="grid" id="str-table"></table></div>
             <div class="table-wrap scroll hidden" id="tb-patches" data-pane="patches"><table class="grid" id="patch-table"></table><h4>UI edit history</h4><table class="grid" id="edit-table"></table></div>
             <section class="tool-browser hidden" id="tb-activity">
               <div class="view-toolbar"><input id="activity-query" type="search" aria-label="Filter activity" placeholder="Filter activity by command, category, PID or thread"/>
@@ -158,6 +166,7 @@
               <div class="trace-toolbar">
                 <button class="mini" id="configure-trace">Configure</button>
                 <span class="mono head-sub" id="trace-info">tracer off</span>
+                <span id="trace-gaps" class="mono hidden" title="Threads at trace sites without a confirmed LLDB breakpoint. Filter by Possible gaps to inspect retained events."></span>
                 <input id="trace-search" class="mono" spellcheck="false" autocomplete="off" placeholder="Filter calls / caller / PID" />
                 <span class="tt-spacer"></span>
                 <label class="tt-filter" data-cat="FILE"><input type="checkbox" checked> <b class="cat-FILE">FILE</b></label>
@@ -167,12 +176,13 @@
               </div>
               <div class="trace-toolbar">
                 <select id="trace-mode" class="mini" aria-label="Trace view">
-                  <option value="calls">Calls</option><option value="events">Raw events</option>
+                  <option value="calls">Grouped calls</option><option value="events">Raw events</option>
                 </select>
                 <select id="trace-result" class="mini" aria-label="Filter by return observation">
                   <option value="all">All results</option><option value="returned">With return</option>
                   <option value="error">Reported errno</option><option value="missing">Without return</option>
                   <option value="unavailable">Capture unavailable</option>
+                  <option value="gaps">Possible gaps</option>
                 </select>
                 <button class="mini" id="trace-older">Earlier</button><button class="mini" id="trace-newer">Later</button>
                 <button class="mini" id="trace-export">Export JSONL</button><span id="trace-window" class="mono head-sub"></span>

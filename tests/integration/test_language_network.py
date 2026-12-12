@@ -132,7 +132,24 @@ class LanguageNetworkTests(unittest.TestCase):
                 self.assertTrue(enabled['ok'], enabled)
                 result = agent.cmd('continue', {'timeout': 40}, timeout=45)
                 self.assertEqual(result.get('event'), 'exited', result)
-                rows = agent.cmd('trace_hits')['hits']
+                trace = agent.cmd('trace_hits')
+                rows = trace['hits']
+                expected_entries = 1
+                if language == 'go' and tls and not spoof:
+                    # A Go task can re-enter the writer on a different OS
+                    # thread. Verify every distinct LLDB stop independently
+                    # of the receiver's strict one-request assertion below.
+                    writer = 'crypto/tls.(*Conn).Write'
+                    hooks = agent.cmd('tracer_config')['active_hooks']
+                    hook, = [h for h in hooks if h['name'] == writer]
+                    expected_entries = hook['lldb_hits']
+                    self.assertGreater(expected_entries, 0,
+                                       f"No LLDB write hit, {trace['unconfirmed_peers']} unconfirmed peers")
+                    entries = [r for r in rows if r.get('symbol') == writer and r.get('phase') == 'entry']
+                    self.assertEqual(len(entries), expected_entries)
+                    self.assertEqual(len({(r['stop_id'], r['tid']) for r in entries}), expected_entries)
+                    for entry in entries:
+                        self.assertEqual(len(entry.get('http_requests', [])), 1)
                 events = agent.cmd('analysis_events')['hits']
                 self.assertFalse(agent.cmd('offline_network')['enabled'])
             if not trust and not bypass:
@@ -146,17 +163,18 @@ class LanguageNetworkTests(unittest.TestCase):
                                     for row in rows), 'file access lost from trace')
             requests = [request for row in rows for request in row.get('http_requests', [])
                         if request.get('url') == '/analyst-check' and request.get('complete')]
-            self.assertEqual(len(requests), 1, requests)
-            request = requests[0]
-            self.assertEqual(request['body']['text'], expected)
-            headers = {h['name'].lower(): h['value'] for h in request['headers']}
-            self.assertEqual(headers['x-macdbg-fixture'], 'benign-' + language)
+            self.assertEqual(len(requests), expected_entries, requests)
+            for request in requests:
+                self.assertEqual(request['body']['text'], expected)
+                headers = {h['name'].lower(): h['value'] for h in request['headers']}
+                self.assertEqual(headers['x-macdbg-fixture'], 'benign-' + language)
             if spoof:
                 self.assertTrue(any(e.get('category') == 'NETWORK' and
                                     e.get('scheme') == ('https' if tls else 'http') for e in events), events)
                 self.assertFalse(received, 'simulation unexpectedly used unrelated server')
             else:
                 self.assertEqual(len(received), 1)
+                self.assertEqual(received[0][0], '/analyst-check')
                 self.assertEqual(received[0][2].decode(), expected)
             if returns:
                 self.assertTrue(any(r.get('phase') == 'return' and r.get('category') == 'NET' and

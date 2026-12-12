@@ -7,6 +7,21 @@ from macdbg.core.trace_log import TraceLog
 
 
 class TraceLogTests(unittest.TestCase):
+    def test_uncertainty_survives_eviction_and_resets_with_the_trace(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = TraceLog(lambda: directory, capacity=1)
+            peers = [{'tid': 3, 'pc': '0x1000'}, {'tid': 4, 'pc': '0x2000'}]
+            log.append('FILE', 'write', unconfirmed_threads=peers)
+            log.append('FILE', 'write')
+            replay = log.snapshot()
+            self.assertEqual(replay['total'], 2)
+            self.assertEqual(replay['unconfirmed_peers'], 2)
+            self.assertEqual([row['n'] for row in replay['hits']], [2])
+            first = json.loads(Path(replay['path']).read_text().splitlines()[0])
+            self.assertEqual(first['unconfirmed_threads'], peers)
+            log.reset()
+            self.assertEqual(log.snapshot()['unconfirmed_peers'], 0)
+
     def test_large_payloads_bound_live_bytes_without_losing_disk_export(self):
         with tempfile.TemporaryDirectory() as directory:
             log = TraceLog(lambda: directory, capacity=2000, capacity_bytes=2000)

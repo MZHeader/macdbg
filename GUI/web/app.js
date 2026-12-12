@@ -13,7 +13,7 @@
   const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
   const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g,
     c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-  const hx = n => (n == null ? '' : '0x' + Math.trunc(Number(n)).toString(16));
+  const hx = window.MacdbgWorkspaceModel.hexAddress;
   const pad = (s, n) => { s = String(s == null ? '' : s); return s.length >= n ? s : s + ' '.repeat(n - s.length); };
   const near = el => el.scrollHeight - el.scrollTop - el.clientHeight < 40;
   const suppliedToken = new URLSearchParams(location.hash.slice(1)).get('token');
@@ -64,6 +64,8 @@
   }
   let lastState = null, previousLocation = null;
   let stringRows = [];
+  let imagePage = {};
+  let unconfirmedPeers = 0;
   let selDisasm = null;   // address of the single-clicked disassembly line
   let traceRows = [];
   let traceBytes = 0;
@@ -94,6 +96,7 @@
       case 'strings_snapshot':
         if (m.run_id === lastState?.run_id) {
           stringRows = m.rows;
+          updateImagePage(m.image_page || {});
           if (!$('#tb-strings').classList.contains('hidden')) {
             renderStrings(stringRows);
             workspace.decorateTables();
@@ -110,6 +113,7 @@
       case 'trace': addTrace(m); break;
       case 'trace_snapshot':
         traceEpoch = m.epoch; traceTotal = m.total;
+        setTraceGaps(m.unconfirmed_peers || 0);
         traceRows = m.hits.map(row => ({ ...row, cat: row.category }));
         traceBytes = traceRows.reduce((total, row) => total + traceRowSize(row), 0);
         trimTraceRows();
@@ -129,6 +133,9 @@
     if (lastState?.run_id !== st.run_id) {
       $('#goto').value = '';
       stringRows = [];
+      const filter = $('#tb-strings .table-search');
+      if (filter) filter.value = '';
+      updateImagePage({});
       renderStrings([]);
     }
     if (lastState && (lastState.run_id !== st.run_id || lastState.thread_id !== st.thread_id || lastState.frame_index !== st.frame_index || lastState.pc !== st.pc)) selDisasm = st.disasm_center ?? null;
@@ -316,6 +323,29 @@
         + `<td class="c-addr">${esc(r[1])}</td><td class="c-dim">${esc(r[2])}</td>`
         + `<td class="c-dim">${esc(r[3])}</td></tr>`).join(''), 'no modules');
   }
+  function updateImagePage(page) {
+    imagePage = page;
+    const paged = page.previous != null || page.next != null || !!page.query;
+    $('#image-pages').classList.toggle('hidden', !paged);
+    if (!paged) return;
+    const range = !page.count ? 'No matches' : page.count === 1 && !page.offset ? '1 match' :
+      (page.offset+1).toLocaleString() + '–' + (page.offset+page.count).toLocaleString();
+    $('#image-range').textContent = 'Image · ' + range + (page.query ? ' for “' + page.query + '”' : '');
+    $('#image-prev').disabled = page.previous == null;
+    $('#image-next').disabled = page.next == null;
+    $('#image-reset').classList.toggle('hidden', !page.query);
+  }
+  function searchImage(reset = false) {
+    const input = $('#tb-strings .table-search');
+    const query = reset ? '' : input.value;
+    if (!reset && !query) {
+      input.focus();
+      workspace.toast('Type text in the filter, then press Enter to search the whole image.');
+      return;
+    }
+    input.value = '';
+    cmd('image_strings', {run_id:lastState.run_id, query});
+  }
   function renderStrings(rows) {
     tbl('str-table', ['src', 'address', 'len', 'encoding', 'region', 'string'],
       rows.map(r => `<tr data-addr="${esc(r[1])}" data-str="${esc(r[3])}"><td class="src-${r[0]}">${esc(r[0])}</td>`
@@ -342,9 +372,15 @@
     const status = active ? `${resolved}/${hooks.length} APIs resolved` : ts.on ? 'Trace ended' : 'Trace off';
     $('#trace-info').textContent = `${status} · caller filter ${ts.scope} · returns ${ts.config?.returns ? 'on' : 'off'}`;
   }
+  function setTraceGaps(count) {
+    unconfirmedPeers = count;
+    $('#trace-gaps').classList.toggle('hidden', !count);
+    $('#trace-gaps').textContent = count + ' unconfirmed';
+  }
   function addTrace(m) {
-    if (traceEpoch !== m.epoch) { traceRows = []; traceBytes = 0; traceEpoch = m.epoch; }
+    if (traceEpoch !== m.epoch) { traceRows = []; traceBytes = 0; traceEpoch = m.epoch; setTraceGaps(0); }
     if (traceRows.length && traceRows[traceRows.length - 1].n >= m.n) return;
+    if (m.unconfirmed_threads?.length) setTraceGaps(unconfirmedPeers + m.unconfirmed_threads.length);
     traceRows.push(m);
     traceBytes += traceRowSize(m);
     trimTraceRows();
@@ -384,7 +420,8 @@
     const bodyText = b => b ? [b.text, JSON.stringify(b.fields), JSON.stringify(b.json), JSON.stringify(b.parts)].join(' ') : '';
     const requests = (m.http_requests || []).map(r => [r.method, r.url,
       (r.headers || []).map(h => h.name + ': ' + h.value).join(' '), bodyText(r.body)].join(' '));
-    const value = [m.call, m.caller, m.caller_module, m.pid, m.tid,
+    const value = [m.call, m.caller, m.caller_module, m.pid, m.tid, m.entry_tid,
+      ...(m.unconfirmed_threads || []).map(peer => peer.tid + ' ' + peer.pc),
       m.entry_call, m.return_error, m.errno_name, m.errno == null ? '' : 'errno '+m.errno,
       m.invocation == null ? '' : '#'+m.invocation,
       m.capture_source, m.capture_error, bodyText(m.payload), ...requests].join(' ').toLowerCase();
@@ -456,10 +493,15 @@
     body.appendChild(traceText('p', 'mono trace-content', m.call));
     body.appendChild(traceText('p', 'm-hint', [m.timestamp, m.capture_source,
       m.pid == null ? '' : 'PID ' + m.pid, m.tid == null ? '' : 'TID ' + m.tid,
+      m.entry_tid == null ? '' : 'Entry TID ' + m.entry_tid,
       m.caller ? (m.caller_module || '')+' '+m.caller : '',
       m.errno == null ? '' : 'errno '+m.errno+' '+(m.errno_name || '')].filter(Boolean).join(' · ')));
     if (m.return_error) body.appendChild(traceText('p','m-hint c-red','Return unavailable · '+m.return_error));
     if (m.capture_error) body.appendChild(traceText('p', 'm-hint c-red', 'Capture unavailable: ' + m.capture_error));
+    for (const peer of m.unconfirmed_threads || []) {
+      body.appendChild(traceText('p', 'm-hint', 'TID ' + peer.tid + ' was at ' + peer.pc +
+        ' during this stop. LLDB reported no breakpoint hit. Excluded from the call count.'));
+    }
     if (m.assembly_skipped) body.appendChild(traceText('p', 'm-hint', 'HTTP assembly: ' + m.assembly_skipped));
     (m.http_requests || []).forEach((request, i) => {
       const section = traceSection(body, (m.http_requests.length > 1 ? (i + 1) + '. ' : '')
@@ -521,7 +563,8 @@
     };
     cell(grouped && entry && result ? entry.n+' / '+result.n : m.n);
     cell((m.timestamp || '').slice(11,23));
-    cell((m.pid || '')+' / '+(m.tid || ''));
+    const migration = grouped && entry && result?.entry_tid != null ? ' → '+result.tid : '';
+    cell((m.pid || '')+' / '+(m.tid || '')+migration);
     cell(m.cat, 'tcat-'+m.cat);
     if (grouped) {
       const status = traceResult(call);
@@ -535,7 +578,8 @@
     cell('').appendChild(button);
     const phase = grouped ? '' : (m.phase || 'entry')+(m.invocation ? ' #'+m.invocation : '')+' · ';
     const displayedCall = grouped && !entry && result.entry_call ? result.entry_call : m.call;
-    cell(phase+displayedCall, 'trace-call');
+    const uncertain = window.MacdbgWorkspaceModel.matchesTraceResult(call, 'gaps');
+    cell((uncertain ? 'Possible gap · ' : '') + phase + displayedCall, uncertain ? 'trace-call trace-gap' : 'trace-call');
     tr.dataset.call = displayedCall;
     tr.dataset.traceN = m.n;
     tr.ondblclick = () => openTraceDetails(m);
@@ -576,13 +620,16 @@
       td.textContent = !traceRows.length ? 'No events recorded. Configure API Trace and enable tracing before running.' :
         'No matches. Check filters and enable return capture in Configure for supported APIs.';
     }
-    const range = (visible.length ? end-visible.length+1 : 0)+'–'+end+' of '+filtered.length;
-    $('#trace-window').textContent = range+(grouped?' calls':' events')+' · '+traceRows.length+' of '+traceTotal+' events retained';
+    const range = visible.length === filtered.length ? String(filtered.length) :
+      (end-visible.length+1)+'–'+end+' of '+filtered.length;
+    const units = grouped ? 'observation' : 'event';
+    $('#trace-window').textContent = range+' '+units+(filtered.length === 1 ? '' : 's')+' · '+
+      traceRows.length+' of '+traceTotal+' event'+(traceTotal === 1 ? '' : 's')+' retained';
     $('#trace-older').disabled = end <= 500;
     $('#trace-newer').disabled = traceViewEnd == null || end >= filtered.length;
     if (stick && traceViewEnd == null) $('#trace-scroll').scrollTop = $('#trace-scroll').scrollHeight;
   }
-  function clearTrace() { traceRows = []; traceBytes = 0; traceEpoch = null; traceTotal = 0; traceViewEnd = null; rebuildTrace(); }
+  function clearTrace() { traceRows = []; traceBytes = 0; traceEpoch = null; traceTotal = 0; traceViewEnd = null; setTraceGaps(0); rebuildTrace(); }
 
   // ---- console -------------------------------------------------------------
   function appendConsole(text, error) {
@@ -1402,7 +1449,9 @@
       const details = el('details','m-hint');
       const incomplete = config.active_hooks.filter(h=>h.state!=='ready').length;
       details.append(traceText('summary','', 'Hook locations · '+incomplete+' incomplete'),
-        traceText('pre','mono', config.active_hooks.map(h=>h.name+'  '+h.state+'  '+h.resolved+'/'+h.locations).join('\n')));
+        traceText('p','', 'LLDB counts breakpoint hits before caller filtering. Repeated entries can belong to one operation.'),
+        traceText('pre','mono', config.active_hooks.map(h=>h.name+'  '+h.state+'  '+h.resolved+'/'+h.locations+
+          ' locations  ·  LLDB hits '+(h.lldb_hits ?? 'unavailable')).join('\n')));
       content.append(details);
     }
     const dialog = analysisDialog('Trace configuration',content);
@@ -1470,6 +1519,16 @@
     $('#defense-summary').onclick = openDefenses;
     $('#memory-width').onchange = () => cmd('view_options',{memory_width:+$('#memory-width').value});
     $('#strings-rescan').onclick=()=>cmd('scan_strings',{encoding:$('#string-encoding').value});
+    $('#image-prev').onclick=()=>cmd('image_strings',{run_id:lastState.run_id,offset:imagePage.previous,query:imagePage.query});
+    $('#image-next').onclick=()=>cmd('image_strings',{run_id:lastState.run_id,offset:imagePage.next,query:imagePage.query});
+    $('#image-find').onclick=()=>searchImage();
+    $('#image-reset').onclick=()=>searchImage(true);
+    $('#tb-strings').addEventListener('keydown', event => {
+      if (event.key === 'Enter' && event.target.matches('.table-search') && !$('#image-pages').classList.contains('hidden')) {
+        event.preventDefault();
+        searchImage();
+      }
+    });
     $('#refresh-regions').onclick = refreshRegions;
     $('#pending-review').onclick = () => { if (pendingPrompt) onPrompt(pendingPrompt); };
     $('#monitor-memory').onclick = async () => { await analysis('memory_monitor',{enabled:!(lastState.memory_analysis || {}).enabled}); await refreshRegions(); };

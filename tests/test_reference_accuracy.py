@@ -18,6 +18,29 @@ def rows(*instructions):
 
 
 class ReferenceAccuracyTests(unittest.TestCase):
+    def test_graph_starts_on_the_selected_page_and_can_return_to_offset_zero(self):
+        db = Mock()
+        db.pc.return_value = 0x1000
+        fn = db.target.ResolveLoadAddress.return_value.GetFunction.return_value
+        fn.GetStartAddress.return_value.GetLoadAddress.return_value = 0x1000
+        fn.GetEndAddress.return_value.GetLoadAddress.return_value = 0x1084
+        nav = CodeNavigation(db)
+        nav.instructions = lambda start, count: [
+            dict(addr=start + 4*i, mn='nop', ops='') for i in range(count)]
+        graph = nav.graph(0x107c, 16)
+        self.assertEqual((graph['previous'], graph['offset'], graph['next']), (0, 64, 128))
+        self.assertEqual(graph['blocks'][0]['instructions'][-1]['addr'], 0x107c)
+        first = nav.graph(0x107c, 16, graph['previous'])
+        self.assertIsNone(first['previous'])
+        self.assertEqual(first['next'], graph['offset'])
+        last = nav.graph(0x107c, 16, graph['next'])
+        self.assertIsNone(last['next'])
+        self.assertTrue(last['truncated'])
+        self.assertEqual(last['previous'], graph['offset'])
+        self.assertIn('0x1080', last['coverage'])
+        with self.assertRaises(ValueError):
+            nav.graph(0x107c, 16, 132)
+
     def test_lldb_addresses_in_a_relocated_local_image(self):
         # Resolve against the loaded image rather than assuming a Mach-O base.
         with tempfile.TemporaryDirectory(prefix='md-refs-', dir='/private/tmp') as directory:

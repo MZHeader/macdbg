@@ -9,7 +9,7 @@ from functools import wraps
 
 import lldb
 
-from .arm64_operands import memory_access
+from .arm64_operands import RETURNS, branch_kind, memory_access
 from .registers import read_unsigned
 
 SCHEMA = 'macdbg.instruction-trace.v1'
@@ -19,7 +19,8 @@ MAX_LINE = 256 * 1024
 COVERAGE = (
     'Recorded single-instruction steps of the selected thread, not continuous hardware tracing. '
     'Other threads and kernel work may run between stops. Memory operands are decoded for common '
-    'scalar/SIMD/pair loads and stores; atomics, exclusive and SVE accesses are not inferred. '
+    'scalar, SIMD, pair and acquire/release transfers. Exclusive, read-modify-write '
+    'and SVE accesses are not inferred. '
     'Captured bytes are debugger observations, not a complete process snapshot. '
     'History browsing does not rewind the live process or external effects.')
 
@@ -224,7 +225,7 @@ class InstructionTrace:
             row['location'] = location(self.dbg, address)
         except ValueError:
             pass
-        if row['mnemonic'].startswith('bl') or row['mnemonic'].startswith('ret'):
+        if branch_kind(row['mnemonic']) == 'call' or row['mnemonic'] in RETURNS:
             row['backtrace'] = [{'pc': hex(f.GetPC()), 'function': f.GetFunctionName() or ''}
                                 for f in list(frame.GetThread())[:12]]
         self.pending = row
@@ -251,12 +252,17 @@ class InstructionTrace:
         row['outcome'] = 'stepped' if exact else 'interrupted'
         if same_thread:
             row['next_pc'] = hex(frame.GetPC())
-        if row['mnemonic'].startswith('b.') or row['mnemonic'] in ('cbz', 'cbnz', 'tbz', 'tbnz'):
+        kind = branch_kind(row['mnemonic'])
+        if kind == 'conditional':
             from .disasm import _branch_target
             destination = _branch_target(row['operands'])
+            fallthrough = int(row['pc'], 16) + 4
+            # A branch to the next instruction has the same PC either way.
+            known = (exact and destination is not None and destination != fallthrough
+                     and frame.GetPC() in (destination, fallthrough))
             row['branch'] = {'destination': hex(destination) if destination is not None else None,
-                             'taken': frame.GetPC() == destination if exact and destination is not None else None,
-                             'source': 'observed next PC' if exact else 'unverified'}
+                             'taken': frame.GetPC() == destination if known else None,
+                             'source': 'observed next PC' if known else 'unverified'}
         row['stop_reason'] = thread.GetStopDescription(256) or ''
         row['after_thread'] = thread.GetThreadID()
         row['changes'] = {}
@@ -274,7 +280,7 @@ class InstructionTrace:
         if exact:
             pc = int(row['pc'], 16)
             self.visited[pc] = self.visited.get(pc, 0) + 1
-            if row['mnemonic'].startswith(('b', 'ret')) or row['mnemonic'] in ('cbz', 'cbnz', 'tbz', 'tbnz'):
+            if kind:
                 self.edges.add((pc, frame.GetPC()))
                 self.edge_code[(pc, frame.GetPC())] = row['bytes']
         return self._append(row)

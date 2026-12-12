@@ -2,6 +2,33 @@
 const assert = require('node:assert/strict');
 const model = require('../GUI/web/workspace-model.js');
 
+assert.equal(model.hexAddress('0xfedcba9876543211'), '0xfedcba9876543211');
+assert.equal(model.hexAddress('18446744073709551615'), '0xffffffffffffffff');
+assert.equal(model.hexAddress(0x100000424), '0x100000424');
+assert.equal(model.hexAddress(Number.MAX_SAFE_INTEGER + 1), 'unavailable');
+assert.equal(model.hexAddress(null), '');
+
+const unconfirmed = {tid:12, unconfirmed_threads:[{tid:14,pc:'0x10008'}]};
+assert.equal(model.matchesTraceResult({entry:unconfirmed}, 'gaps'), true);
+assert.equal(model.matchesTraceResult({entry:{},result:unconfirmed}, 'gaps'), true);
+assert.equal(model.matchesTraceResult({entry:{unconfirmed_threads:[]}}, 'gaps'), false);
+
+{
+  const blocks = Array.from({length:16384}, (_,addr) => ({addr,instructions:[{}]}));
+  const edges = blocks.slice(0,-2).map(b => ({from:b.addr,to:b.addr+1}));
+  edges.push({from:1,to:null},{from:1,to:20000},{from:2,to:0});
+  const layout = model.graphLayout({blocks,edges});
+  assert.equal(layout.positions.size, blocks.length);
+  assert.deepEqual(layout.outgoing.get(1).map(e => e.to), [2,null,20000]);
+  assert.equal(layout.positions.get(2).y, 290);
+  assert.ok(layout.positions.get(16383).y > layout.positions.get(16382).y);
+  assert.equal(layout.height, 40+135*blocks.length);
+  const fork = model.graphLayout({blocks:blocks.slice(0,3),edges:[{from:0,to:2},{from:0,to:1}]},true);
+  assert.equal(fork.positions.get(1).y, fork.positions.get(2).y);
+  assert.ok(fork.positions.get(1).x < fork.positions.get(2).x);
+  assert.equal(fork.positions.get(0).h, 65);
+}
+
 const interrupted={outcome:'interrupted',thread:41,registers:{x0:'0x1'}};
 assert.deepEqual(model.historyRegisters(interrupted),[{name:'x0',before:'0x1',after:null,changed:false}]);
 assert.equal(model.historyRegisters({...interrupted,after_thread:42})[0].after,null);
@@ -81,6 +108,13 @@ assert.equal(model.operandAddress(liveLoad,12),'0x1234');
 assert.equal(model.operandAddress(liveLoad,12,'x0'),null);
 assert.equal(model.operandAddress({...liveLoad,frame_index:1},8),null);
 assert.equal(model.operandAddress({...liveLoad,process_state:'running'},8,'w0'),null);
+const branch = {...liveLoad, instruction_info: {addr:8,live:true,target_register:'x0',
+  links:[{addr:'0x100000200',pane:'disasm'}]}};
+assert.equal(model.operandAddress(branch,8),'0x100000200');
+assert.equal(model.operandAddress(branch,8,'x0'),'0x100000200');
+assert.equal(model.operandAddress(branch,8,'fp'),'0x1122334455');
+branch.instruction_info.links = [];
+assert.equal(model.operandAddress(branch,8,'x0'),null);
 assert.equal(model.typed([0,0,128,63],'f32')[0].value,'1');
 assert.equal(model.typed([65,0],'utf16')[0].value,'A');
 assert.deepEqual(model.encodeUtf16('🙂'),[0x3d,0xd8,0x42,0xde]);

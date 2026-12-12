@@ -100,12 +100,14 @@ class AnalysisStopTests(unittest.TestCase):
         def trace():
             return s.dispatch('tracer_config', {})['active_hooks'][0]
         self.assertEqual(trace()['state'], 'ready')
+        self.assertEqual(trace()['lldb_hits'], 0)
         target.FindBreakpointByID(trace_id).GetLocationAtIndex(0).SetEnabled(False)
         self.assertEqual(trace()['state'], 'disabled')
         self.assertEqual(trace()['resolved'], 0)
         self.assertEqual(trace()['locations'], 1)
         target.BreakpointDelete(trace_id)
         self.assertEqual(trace()['state'], 'missing')
+        self.assertIsNone(trace()['lldb_hits'])
         by_name = {name: bid for bid, name in s.dbg.exit_watch.ids.items()}
         target.FindBreakpointByID(by_name['exit']).SetEnabled(False)
         target.BreakpointDelete(by_name['abort'])

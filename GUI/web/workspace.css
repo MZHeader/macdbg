@@ -77,10 +77,14 @@
 #graph-canvas svg { position:absolute;inset:0;overflow:visible;pointer-events:none; }
 .graph-node { position:absolute;background:var(--bg-panel);border:1px solid var(--border);border-radius:5px;overflow:hidden;width:330px; }
 .graph-node.current { border:2px solid var(--pc); }
-.graph-node header { padding:5px 8px;background:var(--bg-head);color:var(--func-head);cursor:pointer; }
+.graph-node.selected { border-color:var(--accent); }
+#graph-coverage { padding:5px 9px; }
+.graph-node header { padding:5px 8px;background:var(--bg-head);color:var(--func-head);cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis; }
 .graph-node .graph-code { padding:5px 8px;white-space:pre;overflow:auto;max-height:230px; }
 .graph-node .graph-code div { cursor:pointer; }
 .graph-node .graph-code .current { color:var(--pc); }
+.graph-node .graph-code .selected { background:var(--accent-dim); color:var(--accent); }
+.graph-node .graph-code .selected.current { background:var(--pc-bg); color:var(--pc); }
 .graph-edge-note { color:var(--text-dim);padding:4px 8px;font-size:11px; }
 .cx-key { float:right;margin-left:20px;color:var(--text-dim);font-size:11px; }
 .workspace-toast { position:fixed;bottom:55px;left:50%;transform:translateX(-50%);z-index:1000;max-width:650px;padding:10px 15px;border:1px solid var(--border);border-radius:6px;background:var(--bg-elev);white-space:pre-wrap;box-shadow:0 6px 20px #0008; }
@@ -160,6 +164,7 @@
 
 /* Keep the observed result and Details visible on long paths. */
 #trace-table td.trace-call { width:100%; max-width:0; }
+#trace-gaps, #trace-table .trace-gap { color:var(--gold); white-space:nowrap; }
 #trace-table .trace-result-returned { color:var(--blue); }
 #trace-search { width:clamp(180px, 24vw, 380px); }
 #trace-table .trace-result-error { color:var(--coral); }

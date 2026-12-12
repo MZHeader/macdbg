@@ -2,7 +2,7 @@
 import re
 
 from .disasm import _adrp_page, _branch_target, _x_register
-from .arm64_operands import MASK, MEMORY_OPS, PAIR_OPS, memory_access, register_value
+from .arm64_operands import MASK, MEMORY_OPS, PAIR_OPS, is_direct_branch, memory_access, register_value
 
 
 def reference_candidates(rows, read_memory=None):
@@ -10,7 +10,7 @@ def reference_candidates(rows, read_memory=None):
     leaders = set()
     for row in rows:
         mn = row['mn']
-        if mn in ('b', 'bl', 'cbz', 'cbnz', 'tbz', 'tbnz') or mn.startswith('b.'):
+        if is_direct_branch(mn):
             target = _branch_target(row['ops'])
             if target is not None: leaders.add(target)
     candidates = []
@@ -20,6 +20,9 @@ def reference_candidates(rows, read_memory=None):
         if pc in leaders or (previous is not None and pc != previous + 4):
             values.clear()
         previous = pc
+        if mn == 'nop':
+            continue
+        memory_op = mn.partition('.')[0] in MEMORY_OPS
         fields = [f.strip() for f in ops.split(',')]
         destination = fields[0] if fields else ''
         key = _x_register(destination)
@@ -27,7 +30,7 @@ def reference_candidates(rows, read_memory=None):
         new = None
         target = None
         kind = 'basic-block address calculation'
-        if mn in ('b', 'bl', 'cbz', 'cbnz', 'tbz', 'tbnz') or mn.startswith('b.'):
+        if is_direct_branch(mn):
             target = _branch_target(ops); kind = 'decoded direct'
         elif mn == 'adr':
             new = target = _branch_target(ops)
@@ -55,7 +58,7 @@ def reference_candidates(rows, read_memory=None):
                 if shift: right <<= int(shift[1])
                 new = left + right if mn == 'add' else left - right
                 target = new & (0xffffffff if destination.startswith('w') else MASK)
-        elif mn in MEMORY_OPS:
+        elif memory_op:
             access = memory_access(mn, ops, old)
             count = 2 if mn in PAIR_OPS else 1
             destinations = [_x_register(f) for f in fields[:count]]
@@ -75,14 +78,19 @@ def reference_candidates(rows, read_memory=None):
                         new = int.from_bytes(data, 'little', signed=mn.endswith('sw'))
             # Post-indexing updates the base only after the access. Pre-indexing
             # uses the updated address for the access and the subsequent code.
-            writeback = re.search(r'\[(\w+)[^\]]*\](!|,\s*#?(-?(?:0x[\da-fA-F]+|\d+)))$', ops)
+            writeback = re.search(r'\[(\w+)[^\]]*\](!|,\s*#?(-?(?:0x[\da-fA-F]+|\d+)|x\d+|fp|lr))$', ops)
             if writeback:
                 base_key = _x_register(writeback[1])
                 if base_key in old:
                     values.pop(base_key, None)
                     if access and base_key not in destinations:
-                        values[base_key] = ((old[base_key] + int(writeback[3], 0)) & MASK
-                                            if writeback[3] else base)
+                        post = writeback[3]
+                        if post is None:
+                            values[base_key] = base
+                        else:
+                            delta = register_value(old, post) if _x_register(post) else int(post, 0)
+                            if delta is not None:
+                                values[base_key] = (old[base_key] + delta) & MASK
         elif mn in ('br', 'blr'):
             target = register_value(old, destination); kind = 'inferred indirect target from current bytes'
         if target is not None:
@@ -93,7 +101,7 @@ def reference_candidates(rows, read_memory=None):
         if key in values and not no_write: values.pop(key)
         if new is not None and key:
             values[key] = new & (0xffffffff if destination.startswith('w') else MASK)
-        if mn not in MEMORY_OPS and mn not in (
+        if not memory_op and mn not in (
                 'adr', 'adrp', 'mov', 'movz', 'movk', 'movn', 'add', 'sub',
                 'nop', 'cmp', 'cmn', 'tst', 'prfm', 'dmb', 'dsb', 'isb'):
             values.clear()

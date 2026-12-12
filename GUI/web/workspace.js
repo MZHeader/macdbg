@@ -87,7 +87,8 @@
       let restoring=null, serial=0, followToken=0;
       function capture(name) {
         if (name==='history') return {record:advanced.capture()};
-        if (name==='graph') return {graphAddress:address(),overview,zoom:$('#graph-zoom').value};
+        if (name==='graph') return {graphAddress:graph?.address ?? address(), graphOffset:graph?.offset,
+          graphLimit:$('#graph-limit').value, overview, zoom:$('#graph-zoom').value};
         if (name==='symbols') return {symbolPage:symbolNext,symbolQuery};
         if (name==='references') return {referenceNext,referenceQuery};
         if (name!=='cpu') return u.captureTool(name);
@@ -107,7 +108,8 @@
           overview=item.overview;
           $('#graph-zoom').value=item.zoom;
           $('#graph-zoom').oninput();
-          loadGraph(false,item.graphAddress).then(()=>shell.restoreScroll(item));
+          $('#graph-limit').value=item.graphLimit;
+          loadGraph(item.graphOffset,item.graphAddress).then(()=>shell.restoreScroll(item));
         }
         if(item.view==='symbols'){
           if(item.symbolPage===symbolNext && item.symbolQuery===symbolQuery) shell.restoreScroll(item);
@@ -572,13 +574,16 @@
         $$('[data-ref]').forEach(r=>r.ondblclick=()=>{u.cmd('follow_disasm',{addr:r.dataset.ref});});decorateTables();
       }
       let graphRequest=0;
-      async function loadGraph(more=false,at=address()) {
+      async function loadGraph(offset, at=address()) {
         if(!paused() || at==null)return;
         const token=++graphRequest,run=state.run_id;
-        const result=await call('graph',{address:hx(at),limit:+$('#graph-limit').value,offset:more===true&&graph?graph.next||0:0});
+        const result=await call('graph',{address:hx(at),limit:+$('#graph-limit').value,offset});
         if(token!==graphRequest||run!==state.run_id||!paused())return;
         if(!result){clearGraph();return;}
-        graph=result;$('#graph-more').disabled=result.next==null;renderGraph();
+        graph=result;
+        $('#graph-prev').disabled=result.previous==null;
+        $('#graph-more').disabled=result.next==null;
+        renderGraph();
       }
       function clearGraph() {
         ++graphRequest;
@@ -587,22 +592,44 @@
         $('#graph-title').textContent='';
         $('#graph-coverage').textContent='';
         if($('#graph-more'))$('#graph-more').disabled=true;
+        if($('#graph-prev'))$('#graph-prev').disabled=true;
       }
       function renderGraph() {
         if(!graph)return;
-        $('#graph-title').textContent=graph.name||'Function graph';$('#graph-coverage').textContent=graph.coverage+(graph.truncated?' · bounded / incomplete function range':'');
-        const positions=new Map(),blocks=graph.blocks,known=new Set(blocks.map(b=>b.addr)),levels=new Map();let y=20,canvasWidth=800;
-        if(blocks.length){levels.set(blocks[0].addr,0);const queue=[blocks[0].addr];while(queue.length){const from=queue.shift();for(const edge of graph.edges){if(edge.from===from&&known.has(edge.to)&&!levels.has(edge.to)){levels.set(edge.to,levels.get(from)+1);queue.push(edge.to);}}}}
-        let lastLevel=Math.max(0,...levels.values());blocks.forEach(b=>{if(!levels.has(b.addr))levels.set(b.addr,++lastLevel);});
-        for(let level=0;level<=lastLevel;level++){const group=blocks.filter(b=>levels.get(b.addr)===level);let rowHeight=0;group.forEach((block,index)=>{const height=overview?65:Math.min(320,60+block.instructions.length*20);positions.set(block.addr,{x:30+index*390,y,w:330,h:height});rowHeight=Math.max(rowHeight,height);canvasWidth=Math.max(canvasWidth,390*(index+1));});y+=rowHeight+55;}
+        $('#graph-title').textContent = graph.name || 'Function graph';
+        $('#graph-coverage').textContent = graph.coverage;
+        const {blocks} = graph;
+        const {positions, outgoing, width:canvasWidth, height} = M.graphLayout(graph, overview);
         let paths='',html='';
         const pc=state.pc;
-        blocks.forEach(block=>{const p=positions.get(block.addr),current=block.instructions.some(i=>i.addr===pc);const notes=graph.edges.filter(e=>e.from===block.addr && (!positions.has(e.to)||e.source!=='decoded')).map(e=>(e.to==null?'unknown target':hx(e.to))+' · '+e.source);
-          html+=`<section class="graph-node${current?' current':''}" style="left:${p.x}px;top:${p.y}px;height:${p.h}px"><header data-graph-follow="${block.addr}">${hx(block.addr)}${current?' · PC':''}${block.visits?' · '+block.visits+' recorded instruction visits':''}</header>${overview?'':`<div class="graph-code">${block.instructions.map(i=>`<div data-graph-follow="${i.addr}" class="${i.addr===pc?'current':''}">${esc(i.mn.padEnd(7)+' '+i.ops)}</div>`).join('')}</div>`}<div class="graph-edge-note">${esc(notes.join(' · '))}</div></section>`;
-        });
+        for (const block of blocks) {
+          const p = positions.get(block.addr);
+          const current = block.instructions.some(i => i.addr === pc);
+          const selected = block.instructions.some(i => i.addr === graph.address);
+          const notes = outgoing.get(block.addr)
+            .filter(e => !positions.has(e.to) || e.source !== 'decoded')
+            .map(e => (e.to == null ? 'unknown target' : hx(e.to)) + ' · ' + e.source);
+          const label = (current ? ' · PC ' + hx(pc) : '') +
+            (selected && graph.address !== pc ? ' · Selected ' + hx(graph.address) : '');
+          const visits = block.visits ? ' · ' + block.visits + ' recorded instruction visits' : '';
+          const code = overview ? '' : block.instructions.map(i => {
+            const style = (i.addr === pc ? 'current ' : '') + (i.addr === graph.address ? 'selected' : '');
+            const line = esc(i.mn.padEnd(7) + ' ' + i.ops);
+            return `<div data-graph-follow="${i.addr}" class="${style}" title="${hx(i.addr)}">${line}</div>`;
+          }).join('');
+          html += `<section class="graph-node${current ? ' current' : selected ? ' selected' : ''}"
+            style="left:${p.x}px;top:${p.y}px;height:${p.h}px">
+            <header data-graph-follow="${block.addr}">${hx(block.addr)}${label}${visits}</header>
+            ${overview ? '' : '<div class="graph-code">' + code + '</div>'}
+            <div class="graph-edge-note">${esc(notes.join(' · '))}</div></section>`;
+        }
         graph.edges.forEach(edge=>{const a=positions.get(edge.from),b=positions.get(edge.to);if(!a||!b)return;const color=edge.source!=='decoded'?'var(--violet)':edge.kind==='taken'?'var(--g-taken)':edge.kind==='fallthrough'?'var(--g-not)':'var(--blue)';const x=a.x+a.w/2,ex=b.x+b.w/2,sy=a.y+a.h,ey=b.y;paths+=`<path d="M${x},${sy} C${x},${sy+25} ${ex},${ey-25} ${ex},${ey}" fill="none" stroke="${color}" stroke-width="${edge.active?4:2}" opacity="${edge.active===false ? 0.35 : 1}" ${edge.source!=='decoded'?'stroke-dasharray="5 4"':''} marker-end="url(#arrow)"/>`;});
-        $('#graph-canvas').style.width=canvasWidth+'px';$('#graph-canvas').style.height=(y+20)+'px';$('#graph-canvas').innerHTML=`<svg width="${canvasWidth}" height="${y+20}"><defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8" fill="#9eacbd"/></marker></defs>${paths}</svg>`+html;
-        $$('[data-graph-follow]').forEach(n=>n.ondblclick=()=>{u.cmd('follow_disasm',{addr:n.dataset.graphFollow});});
+        $('#graph-canvas').style.width=canvasWidth+'px';$('#graph-canvas').style.height=height+'px';$('#graph-canvas').innerHTML=`<svg width="${canvasWidth}" height="${height}"><defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8" fill="#9eacbd"/></marker></defs>${paths}</svg>`+html;
+        const scroll = $('#graph-scroll');
+        scroll.scrollTop = scroll.scrollLeft = 0;
+        const selected = $('#graph-canvas .graph-code .selected') ||
+          $('#graph-canvas .graph-node.selected, #graph-canvas .graph-node.current');
+        if (selected) selected.scrollIntoView({block:'center', inline:'nearest'});
       }
       const handlers = {
         trace_scope: ()=>u.cmd('trace_scope'),
@@ -721,7 +748,10 @@
       }
       function wire() {
         const graphLimit=document.createElement('select');graphLimit.id='graph-limit';graphLimit.setAttribute('aria-label','Graph instruction budget');graphLimit.innerHTML='<option value="1024">1,024 instructions</option><option value="4096">4,096 instructions</option><option value="16384">16,384 instructions</option>';$('#graph-refresh').after(graphLimit);graphLimit.onchange=()=>loadGraph();
-        button($('#graph-refresh').parentElement,'Next graph range',()=>loadGraph(true),'mini').id='graph-more';
+        const toolbar = $('#graph-refresh').parentElement;
+        button(toolbar,'Previous range',()=>loadGraph(graph.previous,graph.address),'mini').id='graph-prev';
+        button(toolbar,'Next range',()=>loadGraph(graph.next,graph.address),'mini').id='graph-more';
+        $('#graph-prev').disabled=$('#graph-more').disabled=true;
         $('#console-toggle').onclick=()=>setConsole(!settings.console_open);
         shell.wire();
         $('#bp-hardware').onchange=()=>u.cmd('defense',{key:'hw_bps',enabled:$('#bp-hardware').checked});
@@ -746,7 +776,11 @@
         $('#reference-module').onchange=clearReferences;
         $('#reference-address').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();loadReferences(false);}};
         $('#find-references').onclick=()=>loadReferences(false);$('#reference-more').onclick=()=>loadReferences(true);
-        $('#graph-refresh').onclick=loadGraph;$('#graph-overview').onclick=()=>{overview=!overview;renderGraph();};$('#graph-zoom').oninput=()=>$('#graph-canvas').style.transform='scale('+$('#graph-zoom').value/100+')';
+        $('#graph-canvas').ondblclick = event => {
+          const row = event.target.closest('[data-graph-follow]');
+          if (row) u.cmd('follow_disasm', {addr:row.dataset.graphFollow});
+        };
+        $('#graph-refresh').onclick=()=>loadGraph();$('#graph-overview').onclick=()=>{overview=!overview;renderGraph();};$('#graph-zoom').oninput=()=>$('#graph-canvas').style.transform='scale('+$('#graph-zoom').value/100+')';
         $$('.workspace-split').forEach(split=>split.onmousedown=e=>{e.preventDefault();const box=$('#cpu-workspace').getBoundingClientRect(),top=split.dataset.drag==='top';let value;const move=event=>{value=Math.max(30,Math.min(80,100*(top?event.clientY-box.top:event.clientX-box.left)/(top?box.height:box.width)));document.documentElement.style.setProperty(top?'--cpu-top':'--cpu-left',value+'%');};const up=()=>{document.removeEventListener('mousemove',move);document.removeEventListener('mouseup',up);if(value!=null)saveSettings({[top?'top_percent':'left_percent']:value});};document.addEventListener('mousemove',move);document.addEventListener('mouseup',up);});
       }
       function dumpHistory(direction){

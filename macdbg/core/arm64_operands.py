@@ -5,12 +5,38 @@ Unknown modes return no access; a guessed address must never become trace eviden
 import re
 
 MASK = (1 << 64) - 1
+INDIRECT = {'br', 'blr', 'braa', 'brab', 'braaz', 'brabz', 'blraa', 'blrab', 'blraaz', 'blrabz'}
+RETURNS = {'ret', 'retaa', 'retab'}
+CONDITIONAL = {'cbz', 'cbnz', 'tbz', 'tbnz'}
+DIRECT = CONDITIONAL | {'b', 'bl'}
 PAIR_OPS = {'ldp', 'ldpsw', 'ldnp', 'stp', 'stnp'}
-MEMORY_OPS = PAIR_OPS | {
+ORDERED_OPS = {'ldar', 'ldarb', 'ldarh', 'stlr', 'stlrb', 'stlrh'}
+STRUCTURE_OPS = {f'{op}{count}{suffix}'
+                 for op, suffix in (('ld', ''), ('ld', 'r'), ('st', ''))
+                 for count in range(1, 5)}
+MEMORY_OPS = PAIR_OPS | ORDERED_OPS | STRUCTURE_OPS | {
     'ldr', 'ldrb', 'ldrh', 'ldrsb', 'ldrsh', 'ldrsw',
     'ldur', 'ldurb', 'ldurh', 'ldursb', 'ldursh', 'ldursw',
     'str', 'strb', 'strh', 'stur', 'sturb', 'sturh',
 }
+_STRUCTURE = re.compile(
+    r'\{\s*([^}]+?)\s*\}(?:\[(\d+)\])?,\s*\[(x\d+|sp|fp|lr)\]'
+    r'(?:,\s*(x\d+|fp|lr|#(?:0x[\da-fA-F]+|\d+)))?')
+_VECTOR = re.compile(r'v([12]?\d|3[01])(?:\.((?:1|2|4|8|16)?[bhsd]))?')
+
+
+def is_direct_branch(mnemonic):
+    return mnemonic in DIRECT or mnemonic.startswith('b.')
+
+
+def branch_kind(mnemonic):
+    if mnemonic == 'bl' or (mnemonic in INDIRECT and mnemonic.startswith('bl')):
+        return 'call'
+    if mnemonic == 'b' or mnemonic in INDIRECT or mnemonic in RETURNS:
+        return 'terminal'
+    if mnemonic.startswith('b.') or mnemonic in CONDITIONAL:
+        return 'conditional'
+    return None
 
 
 def integer(text):
@@ -31,13 +57,63 @@ def register_value(registers, name):
     return value & (0xffffffff if narrow else MASK)
 
 
+def _structure_access(op, arrangement, operands, registers):
+    """AdvSIMD transfers are contiguous even when lanes are interleaved."""
+    match = _STRUCTURE.fullmatch(operands)
+    if not match:
+        return None
+    group, lane, base, post = match.groups()
+    vectors = [_VECTOR.fullmatch(v.strip()) for v in group.split(',')]
+    count = len(vectors)
+    structures = int(op[2])
+    replicate = op.endswith('r')
+    if not 1 <= count <= 4 or not all(vectors):
+        return None
+    if (structures != 1 or replicate or lane is not None) and count != structures:
+        return None
+    # Apple puts the arrangement on the mnemonic. Other LLDB builds may
+    # put it on each register. A mixed list is not a valid transfer.
+    shape = arrangement or vectors[0][2]
+    if not shape or any(v[2] != (None if arrangement else shape) or
+                        int(v[1]) != (int(vectors[0][1]) + i) % 32
+                        for i, v in enumerate(vectors)):
+        return None
+    element = {'b': 1, 'h': 2, 's': 4, 'd': 8}.get(shape[-1])
+    if not element:
+        return None
+    if lane is not None:
+        if replicate or len(shape) != 1 or int(lane) >= 16 // element:
+            return None
+        size = count * element
+    else:
+        if shape not in ('8b', '16b', '4h', '8h', '2s', '4s', '1d', '2d'):
+            return None
+        if shape == '1d' and structures > 1 and not replicate:
+            return None
+        size = count * element * (1 if replicate else int(shape[:-1]))
+    if post and post.startswith('#') and integer(post) != size:
+        return None
+    address = register_value(registers, base)
+    if address is None:
+        return None
+    return {'address': hex(address), 'size': size,
+            'access': 'read' if op.startswith('ld') else 'write',
+            'source': 'decoded operand'}
+
+
 def memory_access(mnemonic, operands, registers):
     """Return one contiguous access for common scalar, SIMD and pair transfers.
 
-    Exclusive/atomic/SVE operations are intentionally not treated as ordinary
+    Exclusive/read-modify-write/SVE operations are not treated as ordinary
     stores: a write may fail, or touch a predicate-dependent range.
     """
+    op, _, arrangement = mnemonic.partition('.')
+    if op in STRUCTURE_OPS:
+        return _structure_access(op, arrangement, operands, registers)
     if mnemonic not in MEMORY_OPS:
+        return None
+    if mnemonic in ORDERED_OPS and not re.fullmatch(
+            r'(?:[xw](?:\d+|zr)|fp|lr),\s*\[(?:x\d+|sp|fp|lr)(?:,\s*#0)?\]', operands):
         return None
     first = operands.split(',')[0].strip()
     if not re.fullmatch(r'(?:[xwqdsbh]\d+|[xw]zr|fp|lr)', first):

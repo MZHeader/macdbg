@@ -6,7 +6,7 @@ from typing import Callable, List, Optional
 
 import lldb
 
-from .arm64_operands import MASK, memory_access
+from .arm64_operands import MASK, is_direct_branch, memory_access
 from .pointer_preview import preview_address
 from .registers import read_unsigned
 
@@ -71,7 +71,7 @@ def _preview_addr(read_mem, target: lldb.SBTarget, addr: int) -> str:
 def _annotate_pairs(rows: List[DisasmRow], read_mem, target: lldb.SBTarget) -> None:
     """Find adrp+add / adrp+ldr pairs and attach a preview of what the
     computed address holds."""
-    leaders = {_branch_target(row.operands) for row in rows if row.mnemonic in _BRANCH_MNEMONICS}
+    leaders = {_branch_target(row.operands) for row in rows if is_direct_branch(row.mnemonic)}
     for i, row in enumerate(rows):
         if row.mnemonic.lower() != "adrp":
             continue
@@ -216,13 +216,6 @@ def _mark_function_heads(rows: List[DisasmRow], target: lldb.SBTarget) -> None:
             r.function_head = name
 
 
-_BRANCH_MNEMONICS = {
-    "b", "bl", "b.eq", "b.ne", "b.cs", "b.hs", "b.cc", "b.lo", "b.mi", "b.pl",
-    "b.vs", "b.vc", "b.hi", "b.ls", "b.ge", "b.lt", "b.gt", "b.le", "b.al", "b.nv",
-    "cbz", "cbnz", "tbz", "tbnz",
-}
-
-
 def _draw_branch_gutter(rows: List[DisasmRow], width: int = 4,
                          frame: Optional["lldb.SBFrame"] = None) -> None:
     """Draw an arrow gutter for branches whose source and target are both in
@@ -234,10 +227,7 @@ def _draw_branch_gutter(rows: List[DisasmRow], width: int = 4,
     branches = []
     for i, r in enumerate(rows):
         mn = r.mnemonic.lower()
-        base = mn.split(".")[0]
-        if mn not in _BRANCH_MNEMONICS and base != "b" and mn not in ("cbz", "cbnz", "tbz", "tbnz"):
-            continue
-        if mn == "bl":
+        if mn == "bl" or not is_direct_branch(mn):
             continue
         target = _branch_target(r.operands)
         if target is None:
@@ -250,25 +240,24 @@ def _draw_branch_gutter(rows: List[DisasmRow], width: int = 4,
         top, bot = (i, j) if i < j else (j, i)
         branches.append({"src": i, "dst": j, "top": top, "bot": bot,
                          "cond": mn != "b", "row": r})
-    lanes: List[List[dict]] = []
-    for br in sorted(branches, key=lambda b: (b["bot"] - b["top"], b["top"])):
-        for lane in lanes:
-            if all(b["bot"] < br["top"] or b["top"] > br["bot"] for b in lane):
-                lane.append(br)
-                br["lane"] = lanes.index(lane)
-                break
-        else:
-            lanes.append([br])
-            br["lane"] = len(lanes) - 1
     if not branches:
         return
-    n_lanes = min(len(lanes), width - 1)
+    # One bit per occupied row, including both endpoints. Only allocate
+    # visible lanes. The last column is reserved for arrowheads.
+    occupied = [0] * (width - 1)
+    for br in sorted(branches, key=lambda b: (b["bot"] - b["top"], b["top"])):
+        span = ((1 << (br["bot"] - br["top"] + 1)) - 1) << br["top"]
+        for lane, used in enumerate(occupied):
+            if not used & span:
+                occupied[lane] |= span
+                br["lane"] = lane
+                break
     grid = [[" "] * width for _ in rows]
     styles_per_row: List[List[Optional[str]]] = [[None] * width for _ in rows]
     default_style = "#767676"
     for br in branches:
-        lane = br["lane"]
-        if lane >= n_lanes:
+        lane = br.get("lane")
+        if lane is None:
             continue
         col = width - 2 - lane
         going_down = br["src"] < br["dst"]

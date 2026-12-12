@@ -197,7 +197,7 @@ class Workspace:
                         'location': code_location(self.dbg, address)}
             offset = int(args.get('offset', 0))
             if action == 'graph':
-                return self.code.graph(address, int(args.get('limit', 1024)), offset,
+                return self.code.graph(address, int(args.get('limit', 1024)), offset if 'offset' in args else None,
                                        allow_live=frame is None)
             if 'expected_address' in args and int(args['expected_address'], 0) != address:
                 raise ValueError('The reference address changed. Start a new search.')

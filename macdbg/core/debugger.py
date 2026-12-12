@@ -5,7 +5,8 @@ import json
 import re
 import struct
 import time
-from typing import Dict, List, Optional, Tuple
+from itertools import islice
+from typing import Dict, List, NamedTuple, Optional, Tuple
 
 import lldb
 
@@ -21,10 +22,24 @@ from .breakpoints import breakpoint_locations
 from . import launch as launch_config, investigation
 from .state import sha256_of
 from .analysis_memory import MemoryAnalysis
+from .arm64_operands import branch_kind
 from .instruction_trace import InstructionTrace
+from .registers import read_unsigned
 from .syscall_monitor import SyscallMonitor
 from .offline_network import OfflineNetwork
 from .state import BinaryState, StoredBP, Patch, load_for, STATE_DIR
+
+
+class StepError(RuntimeError):
+    """The requested thread plan could not start."""
+
+
+class _CallStep(NamedTuple):
+    process: int
+    thread: int
+    stop: int
+    sp: int
+    return_pc: int
 
 
 class Debugger:
@@ -49,6 +64,8 @@ class Debugger:
         # by frame depth rather than left to be hijacked by an auto-continue.
         self._step_active: bool = False
         self._step_target_depth: Optional[int] = None
+        self._step_call = None
+        self._entered_call = None
 
         self._out_r_fd, self._out_w_fd = os.pipe()
         os.set_blocking(self._out_r_fd, False)
@@ -875,31 +892,60 @@ class Debugger:
             raise
         return True, "running to {:#x}".format(addr)
 
+    def _run_thread_plan(self, start, *args):
+        """Don't wait for a stop event when LLDB refused to start a plan."""
+        def run():
+            error = lldb.SBError()
+            start(*args, error)
+            return error
+
+        error = self._run_execution(run)
+        if error.Fail():
+            self.cancel_user_step()
+            raise StepError(error.GetCString() or 'LLDB could not start the step')
+
+    def _just_entered_call(self, thread, call):
+        # At the very first stop after an ARM64 call, LR must equal the
+        # instruction after the call and the callee has not yet changed SP.
+        if (not call or self.process.GetUniqueID() != call.process
+                or thread.GetThreadID() != call.thread or self.process.GetStopID() != call.stop + 1
+                or thread.GetSelectedFrame().GetFrameID() != 0
+                or thread.GetStopReason() not in (lldb.eStopReasonPlanComplete, lldb.eStopReasonTrace)):
+            return False
+        frame = thread.GetFrameAtIndex(0)
+        return (frame.IsValid() and frame.GetPC() != call.return_pc and frame.GetSP() == call.sp
+                and read_unsigned(frame, 'lr') == call.return_pc)
+
     def step_in(self) -> None:
-        t = self._thread()
-        if t:
-            self._process_cloak_step_stop(t)
-            # Single instruction, no depth target: whatever it lands on is the
-            # stop, even if that is a traced libSystem entry.
-            self._step_active = True
-            self._step_target_depth = None
-            self._pending_step_scrubs = None
-            if hasattr(self, 'instruction_trace'):
-                self.instruction_trace.capture()
-            self._run_execution(lambda: t.StepInstruction(False))
+        self._step_instruction(over=False)
 
     def step_out(self) -> None:
         """Run until the current frame returns (gdb's 'finish')."""
         t = self._thread()
-        if t:
-            if hasattr(self, 'instruction_trace'):
-                self.instruction_trace.gap('Step out: callee instructions are not recorded')
-            self._check_step_out_frame(t)
-            self._process_cloak_step_stop(t)
-            self._require_step_slot()
-            self._step_active = True
+        if not t or not t.GetFrameAtIndex(0).IsValid():
+            raise StepError('No live frame to step out of')
+        self._check_step_out_frame(t)
+        self._process_cloak_step_stop(t)
+        self._require_step_slot()
+        caller = t.GetFrameAtIndex(1)
+        fallback = None
+        if self._entered_call and not self.analysis_cloak.enabled:
+            call, entry_pc = self._entered_call
+            if (t.GetFrameAtIndex(0).GetPC() == entry_pc and self._just_entered_call(t, call)
+                    and (not caller.IsValid() or caller.GetPC() != call.return_pc)):
+                fallback = call.return_pc
+        if fallback is None and not caller.IsValid():
+            raise StepError('LLDB cannot unwind this frame. Step Out requires a known caller.')
+        if hasattr(self, 'instruction_trace'):
+            self.instruction_trace.gap('Step out: callee instructions are not recorded')
+        self._step_active = True
+        self._pending_step_scrubs = None
+        self._entered_call = None
+        if fallback is not None:
+            self._step_target_depth = None
+            self._run_thread_plan(t.RunToAddress, fallback)
+        else:
             self._step_target_depth = t.GetNumFrames() - 1
-            self._pending_step_scrubs = None
             self._hardware_step_out(t)
 
     def _require_step_slot(self):
@@ -913,7 +959,7 @@ class Debugger:
 
     def _hardware_step_out(self, thread):
         if not self.analysis_cloak.enabled:
-            self._run_execution(thread.StepOut)
+            self._run_thread_plan(thread.StepOut)
             return
         self._check_step_out_frame(thread)
         self._require_step_slot()
@@ -947,8 +993,6 @@ class Debugger:
             self.cancel_user_step()
             raise
 
-    _CALL_MNEMONICS = {"bl", "blr", "blraa", "blrab", "blraaz", "blrabz"}
-
     def _is_call_at(self, pc: int) -> bool:
         if not self.target or not self.target.IsValid():
             return False
@@ -956,41 +1000,33 @@ class Debugger:
         if insns.GetSize() < 1:
             return False
         mn = (insns.GetInstructionAtIndex(0).GetMnemonic(self.target) or "").lower()
-        return mn in self._CALL_MNEMONICS
+        return branch_kind(mn) == 'call'
 
     def step_over(self) -> None:
-        """Step over the current instruction.
+        self._step_instruction(over=True)
 
-        We never use StepInstruction(step_over=True): its step-over-a-call thread
-        plan can run to process exit on some call sites (indirect / PAC calls
-        especially). Instead:
-          * non-call: StepInstruction(False), a single instruction step.
-          * call: StepInstruction(False) to step *into* the callee, then
-            advance_user_step() runs back out to the caller frame.
-        advance_user_step() completes the step by frame depth, so tracer /
-        anti-debug breakpoints firing inside the callee can't hijack it into a
-        free run (the "step over runs away when Trace is on" bug)."""
+    def _step_instruction(self, *, over):
+        """Single-step first. For a call, Step Over then returns to the caller."""
         t = self._thread()
-        if not t or not self.target or not self.target.IsValid():
-            return
-        frame = t.GetFrameAtIndex(0)
-        if not frame or not frame.IsValid():
-            return
+        if not t or not self.target or not self.target.IsValid() or not t.GetFrameAtIndex(0).IsValid():
+            raise StepError('No live frame to step')
         self._process_cloak_step_stop(t)
         frame = t.GetFrameAtIndex(0)
         if not frame.IsValid():
-            return
-        if self._is_call_at(frame.GetPC()):
+            raise StepError('No live frame to step')
+        call = self._is_call_at(frame.GetPC())
+        if over and call:
             self._require_step_slot()
         self._step_active = True
         self._pending_step_scrubs = None
-        if self._is_call_at(frame.GetPC()):
-            self._step_target_depth = t.GetNumFrames()
-        else:
-            self._step_target_depth = None
+        self._step_target_depth = t.GetNumFrames() if over and call else None
+        self._entered_call = self._step_call = None
+        if call and not self.analysis_cloak.enabled:
+            self._step_call = _CallStep(self.process.GetUniqueID(), t.GetThreadID(), self.process.GetStopID(),
+                                        frame.GetSP(), frame.GetPC() + 4)
         if hasattr(self, 'instruction_trace'):
-            self.instruction_trace.capture('step_over')
-        self._run_execution(lambda: t.StepInstruction(False))
+            self.instruction_trace.capture('step_over' if over else 'step_in')
+        self._run_thread_plan(t.StepInstruction, False)
 
     def advance_user_step(self, auto_bp_ids=None) -> str:
         """Called on every stop. Drives an in-flight user step to completion.
@@ -1007,6 +1043,10 @@ class Debugger:
             return "inactive"
         t = self._thread()
         if not t or not t.GetFrameAtIndex(0).IsValid():
+            self.cancel_user_step()
+            return "done"
+        call, self._step_call = self._step_call, None
+        if call and t.GetThreadID() != call.thread:
             self.cancel_user_step()
             return "done"
         hit = ({t.GetStopReasonDataAtIndex(i)
@@ -1026,6 +1066,8 @@ class Debugger:
         # Single-instruction step (step-in, or step-over of a non-call): done.
         if self._step_target_depth is None:
             self.cancel_user_step()
+            if self._just_entered_call(t, call):
+                self._entered_call = (call, t.GetFrameAtIndex(0).GetPC())
             return "done"
         # Still inside the callee. Stopping on a breakpoint here is either a
         # genuine user breakpoint (end the step, x64dbg-style) or a defense
@@ -1046,6 +1088,14 @@ class Debugger:
         # re-checked *after* _defense_step_action because a fake-the-call defense
         # (ptrace/mach/setsid) pops the callee frame via `thread return`, which
         # can itself finish the step -- StepOut-ing again would overshoot.
+        if self._just_entered_call(t, call):
+            caller = t.GetFrameAtIndex(1)
+            if (t.GetNumFrames() <= self._step_target_depth or not caller.IsValid()
+                    or caller.GetPC() != call.return_pc):
+                # Stripped code can lack a usable unwind even at callee entry.
+                self._step_target_depth = None
+                self._run_thread_plan(t.RunToAddress, call.return_pc)
+                return "more"
         if t.GetNumFrames() <= self._step_target_depth:
             self.cancel_user_step()
             return "done"
@@ -1199,6 +1249,8 @@ class Debugger:
     def cancel_user_step(self) -> None:
         self._step_active = False
         self._step_target_depth = None
+        self._step_call = None
+        self._entered_call = None
         self._pending_step_scrubs = None
         self._step_plan_active = False
         self._step_plan_depth = None
@@ -2676,7 +2728,8 @@ class Debugger:
         from .scanning import live_strings
         return live_strings(self, min_len, budget_bytes, cancelled, encoding, address, size)
 
-    def extract_strings(self, min_len: int = 5, limit: Optional[int] = None, *, with_encoding=False):
+    def extract_strings(self, min_len: int = 5, limit: Optional[int] = None, *,
+                        with_encoding=False, offset=0, query=''):
         """Return (load address, text) pairs, optionally including the encoding."""
         if min_len < 1:
             raise ValueError('Minimum string length must be positive')
@@ -2685,18 +2738,17 @@ class Debugger:
         exec_mod = self.target.FindModule(self.target.GetExecutable())
         if not exec_mod.IsValid():
             return []
-        out = []
-        for s in range(exec_mod.GetNumSections()):
-            sec = exec_mod.GetSectionAtIndex(s)
-            self._collect_strings_in(sec, min_len, out, limit)
-        return out if with_encoding else [(addr, text) for addr, text, _ in out]
+        needle = query.casefold()
+        matches = (row for s in range(exec_mod.GetNumSections())
+                   for row in self._image_strings_in(exec_mod.GetSectionAtIndex(s), min_len)
+                   if not needle or needle in row[1].casefold())
+        page = islice(matches, offset, None if limit is None else offset + limit)
+        return list(page) if with_encoding else [(addr, text) for addr, text, _ in page]
 
-    def _collect_strings_in(self, sec, min_len: int, out, limit=None) -> None:
-        if limit is not None and len(out) >= limit:
-            return
+    def _image_strings_in(self, sec, min_len):
         if sec.GetNumSubSections() > 0:
             for i in range(sec.GetNumSubSections()):
-                self._collect_strings_in(sec.GetSubSectionAtIndex(i), min_len, out, limit)
+                yield from self._image_strings_in(sec.GetSubSectionAtIndex(i), min_len)
             return
         name = sec.GetName() or ""
         if name not in self._STRING_SECTIONS or not sec.GetByteSize():
@@ -2709,10 +2761,7 @@ class Debugger:
         if not err.Success() or not data:
             return
         from .scanning import image_strings
-        for row in image_strings(bytes(data), load, min_len, wide=name == '__ustring'):
-            out.append(row)
-            if limit is not None and len(out) >= limit:
-                return
+        yield from image_strings(bytes(data), load, min_len, wide=name == '__ustring')
 
     def handle_command(self, cmd: str) -> Tuple[bool, str, str]:
         try:

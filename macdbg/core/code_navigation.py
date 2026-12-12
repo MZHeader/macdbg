@@ -6,12 +6,9 @@ import lldb
 
 from .disasm import DisasmRow, _adrp_page, _branch_target, _evaluate_condition
 from .code_flow import reference_candidates
-from .arm64_operands import PAIR_OPS, memory_access
+from .arm64_operands import INDIRECT, PAIR_OPS, RETURNS, STRUCTURE_OPS, branch_kind, memory_access
 from .pointer_preview import preview_address
 from .registers import read_unsigned
-
-INDIRECT = {'br', 'blr', 'braa', 'brab', 'braaz', 'brabz', 'blraa', 'blrab', 'blraaz', 'blrabz'}
-CONDITIONAL = {'cbz', 'cbnz', 'tbz', 'tbnz'}
 
 # Fixed arguments only. In particular, optional arguments need a concrete ABI
 # and signature, and an integer such as a length must not be dereferenced.
@@ -25,16 +22,6 @@ CALL_ARGUMENTS = {
     'objc_msgSend': ('receiver', 'selector'),
 }
 INT_ARGUMENTS = {'dirfd', 'fd', 'flags', 'protection', 'request', 'pid', 'data'}
-
-
-def branch_kind(mnemonic):
-    if mnemonic == 'bl' or (mnemonic in INDIRECT and mnemonic.startswith('bl')):
-        return 'call'
-    if mnemonic == 'b' or mnemonic in INDIRECT or mnemonic.startswith('ret'):
-        return 'terminal'
-    if mnemonic.startswith('b.') or mnemonic in CONDITIONAL:
-        return 'conditional'
-    return None
 
 
 def blocks_for(rows, observed=(), *, inferred=()):
@@ -101,14 +88,45 @@ class CodeNavigation:
             self.observed.clear()
             self.observed_code.clear()
 
-    def instructions(self, address, count):
+    def instructions(self, address, count, *, for_references=False):
         target = self.dbg.target
         instructions = target.ReadInstructions(lldb.SBAddress(address,target), min(count,16384))
-        return [{'addr':i.GetAddress().GetLoadAddress(target), 'mn':i.GetMnemonic(target) or '',
-                 'ops':i.GetOperands(target) or '', 'comment':i.GetComment(target) or ''} for i in instructions]
+        rows = []
+        for insn in instructions:
+            mn = insn.GetMnemonic(target) or ''
+            row = {'addr': insn.GetAddress().GetLoadAddress(target), 'mn': mn,
+                   'ops': '' if mn == 'nop' else insn.GetOperands(target) or ''}
+            # A reference scan uses the decoded operands. Resolve LLDB's
+            # comments only for matches, using the same instruction objects.
+            if for_references:
+                row['_instruction'] = insn
+            else:
+                row['comment'] = insn.GetComment(target) or ''
+            rows.append(row)
+        return rows
 
     def preview(self, address):
         return preview_address(address, self.dbg.target, self.dbg.read_memory).text
+
+    def _code_address(self, mnemonic, value):
+        """Ask LLDB for the display address of a signed branch operand.
+
+        This is a read-only hint. LLDB's address masks do not tell us whether
+        the instruction will authenticate the pointer or reach this address.
+        """
+        if mnemonic in ('br', 'blr', 'ret'):
+            return value
+        fix = getattr(self.dbg.process, 'FixAddress', None)
+        code_mask = getattr(lldb, 'eAddressMaskTypeCode', None)
+        if not fix or code_mask is None:
+            return None
+        address = fix(value, code_mask)
+        if not address or address == lldb.LLDB_INVALID_ADDRESS or address % 4:
+            return None
+        section = self.dbg.target.ResolveLoadAddress(address).GetSection()
+        if section.IsValid() and section.GetSectionType() == lldb.eSectionTypeCode:
+            return address
+        return None
 
     def info(self, address, *, allow_live=True):
         rows = self.instructions(address,1)
@@ -153,6 +171,9 @@ class CodeNavigation:
                     lines.append('Memory: unreadable')
                 elif len(data) != width:
                     lines.append(f"Memory: {data.hex(' ')} · partial read ({len(data)}/{width} bytes)")
+                elif row['mn'].partition('.')[0] in STRUCTURE_OPS:
+                    # Interleaved lanes do not represent a single scalar.
+                    lines.append('Memory: ' + data.hex(' '))
                 else:
                     lines.append('Memory: ' + data.hex(' '))
                     pair = row['mn'] in PAIR_OPS
@@ -175,14 +196,23 @@ class CodeNavigation:
                 links.append({'addr':access['address'],'label':'Effective address','pane':'memory'})
             else:
                 lines.append('Memory access unavailable for these operands.')
-        if row['mn'] in INDIRECT:
-            operand = row['ops'].split(',')[0].strip()
+        if row['mn'] in INDIRECT or row['mn'] in RETURNS:
+            operand = row['ops'].partition(',')[0].strip() or 'lr'
+            row = dict(row, target_register=operand)
             value = reg(operand)
-            if value is not None:
-                lines.append('Live {} = {:#x} (register value; not an observed edge)'.format(operand,value))
-                links.append({'addr':hex(value),'label':'Indirect target register'})
-                target = value
-        if row['mn'] in ('bl','blr','blraa','blrab','blraaz','blrabz'):
+            if value is None:
+                lines.append(f'Live {operand} unavailable')
+            else:
+                lines.append(f'Live {operand} = {value:#x}')
+                target = self._code_address(row['mn'], value)
+                if target is None:
+                    lines.append('LLDB code address unavailable')
+                else:
+                    label = 'Return address' if row['mn'] in RETURNS else 'Indirect target'
+                    if row['mn'] not in ('br', 'blr', 'ret'):
+                        label = 'LLDB code address'
+                    links.append({'addr':hex(target), 'label':f'{label} {target:#x}', 'pane':'disasm'})
+        if branch_kind(row['mn']) == 'call':
             name = row['comment'] or (self.preview(target) if target else '')
             lines.append('Call: '+(name or 'indirect / unknown signature'))
             # An exact import or symbol, never a substring like Reader::read().
@@ -241,7 +271,7 @@ class CodeNavigation:
                 self.observed.add((previous[2],thread.GetFrameAtIndex(0).GetPC()))
                 self.observed_code[(previous[2],thread.GetFrameAtIndex(0).GetPC())] = previous[3]
 
-    def graph(self,address,limit=1024,offset=0,*,allow_live=True):
+    def graph(self,address,limit=1024,offset=None,*,allow_live=True):
         self.sync()
         target = self.dbg.target
         if not 0 < address < 1 << 64 or address % 4:
@@ -252,13 +282,20 @@ class CodeNavigation:
         start = item.GetStartAddress().GetLoadAddress(target) if item.IsValid() else address
         end = item.GetEndAddress().GetLoadAddress(target) if item.IsValid() else 0
         known = start <= address < end < lldb.LLDB_INVALID_ADDRESS
-        limit, offset = int(limit), int(offset)
-        if not 16 <= limit <= 16384 or offset < 0 or offset % 4: raise ValueError('Invalid graph range')
+        limit = int(limit)
+        if not 16 <= limit <= 16384:
+            raise ValueError('Invalid graph range')
         if not known:
             start, end = address, min(1 << 64, address + limit*4)
             section = resolved.GetSection()
             if section.IsValid():
                 end = min(end, section.GetLoadAddress(target) + section.GetByteSize())
+        # Open the page containing the selection. An explicit zero still
+        # requests the beginning, even when the selection is on a later page.
+        page_size = 4 * limit
+        offset = (address - start) // page_size * page_size if offset is None else int(offset)
+        if offset < 0 or offset % 4:
+            raise ValueError('Invalid graph range')
         if start+offset+4 > end: raise ValueError('Graph offset is outside the function')
         count = min((end-start-offset)//4,limit)
         rows = self.instructions(start+offset,count)
@@ -286,10 +323,20 @@ class CodeNavigation:
                 for edge in edges:
                     if edge['from']==block['addr'] and taken is not None:
                         edge['active'] = (edge['kind']=='taken') == taken
+        coverage = f'{len(rows):,} instruction{"s" if len(rows) != 1 else ""}'
+        if rows:
+            coverage += f" · {rows[0]['addr']:#x}–{rows[-1]['addr']:#x}"
+        if not known:
+            coverage += ' · Unknown function boundary'
+        elif len(rows) < count:
+            coverage += ' · Decode stopped early'
+        elif offset or start + len(rows) * 4 < end:
+            coverage += ' · Partial function'
         return {'name':item.GetName() if item.IsValid() else 'Unknown function', 'start':start,
-                'blocks':blocks,'edges':edges,'pc':pc, 'truncated':start+offset+len(rows)*4<end or not known,
+                'address':address, 'offset':offset, 'previous':max(0, offset - page_size) if offset else None,
+                'blocks':blocks,'edges':edges,'pc':pc, 'truncated':offset > 0 or start+offset+len(rows)*4<end or not known,
                 'next':offset+len(rows)*4 if len(rows)==count and start+offset+len(rows)*4+4<=end else None,
-                'coverage':'{} decoded instructions. Direct, inferred and observed edges are distinguished; unresolved edges remain explicit. {}'.format(len(rows), 'Unknown function boundary; selected window only.' if not known else '')}
+                'coverage':coverage}
 
     def module(self,name=None):
         if not self.dbg.target: raise ValueError('Open a target first')
@@ -309,20 +356,25 @@ class CodeNavigation:
 
     def symbols(self,query='',module=None,offset=0):
         mod = self.module(module)
-        if offset<0 or offset>mod.GetNumSymbols() or len(query)>1024:
+        total = mod.GetNumSymbols()
+        if offset<0 or offset>total or len(query)>1024:
             raise ValueError('Invalid symbol query or offset')
         rows, scanned = [], 0
-        end = min(mod.GetNumSymbols(),offset+50000)
+        needle = query.casefold()
+        filename = mod.GetFileSpec().GetFilename()
+        end = min(total,offset+50000)
         for index in range(offset,end):
             symbol = mod.GetSymbolAtIndex(index); scanned += 1
             name = symbol.GetName() or ''
+            if needle and needle not in name.casefold():
+                continue
             address = symbol.GetStartAddress().GetLoadAddress(self.dbg.target)
-            if query.casefold() not in name.casefold() or address == lldb.LLDB_INVALID_ADDRESS: continue
-            rows.append({'name':name,'addr':address,'module':mod.GetFileSpec().GetFilename(),
+            if address == lldb.LLDB_INVALID_ADDRESS: continue
+            rows.append({'name':name,'addr':address,'module':filename,
                          'kind':{lldb.eSymbolTypeCode:'code',lldb.eSymbolTypeData:'data',
                                  lldb.eSymbolTypeTrampoline:'import stub'}.get(symbol.GetType(),'other')})
             if len(rows) == 500: break
-        return {'rows':rows,'next':offset+scanned,'complete':offset+scanned>=mod.GetNumSymbols(),'total':mod.GetNumSymbols()}
+        return {'rows':rows,'next':offset+scanned,'complete':offset+scanned>=total,'total':total}
 
     def references(self,address,module=None,offset=0):
         mod = self.module(module)
@@ -334,9 +386,13 @@ class CodeNavigation:
         if offset < 0 or offset % 4 or offset > size: raise ValueError('Invalid scan offset')
         scan_start = max(0,offset-1024)
         requested = min((size-scan_start)//4,16384)
-        rows = self.instructions(base+scan_start,requested) if requested else []
+        rows = self.instructions(base+scan_start,requested,for_references=True) if requested else []
         refs = [r for r in reference_candidates(rows, self.dbg.read_memory)
                 if r['target'] == address and r['addr'] >= base+offset]
+        for ref in refs:
+            instruction = ref.pop('_instruction', None)
+            if instruction is not None:
+                ref['comment'] = instruction.GetComment(self.dbg.target) or ''
         next_offset = scan_start+len(rows)*4
         short = len(rows) < requested or 0 < size - next_offset < 4
         return {'rows':refs,'next':next_offset,'complete':next_offset>=size or short,

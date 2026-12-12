@@ -169,10 +169,13 @@ def log_trace_stop(debugger, tracer, emit):
     stop_id = process.GetStopID()
     visible = query = None
     hits = []
+    peers = []
     # Snapshot IDs before consuming any return sites shared by several threads.
     for thread in process:
         reason = thread.GetStopReason()
         if reason in (lldb.eStopReasonInvalid, lldb.eStopReasonNone):
+            if reason == lldb.eStopReasonNone:
+                peers.append(thread)
             continue
         if reason == lldb.eStopReasonSignal and thread.GetStopReasonDataCount():
             # All-stop can include a pending runtime signal on a peer thread.
@@ -204,6 +207,38 @@ def log_trace_stop(debugger, tracer, emit):
 
     if not hits:
         return False
+    # LLDB sometimes parks a peer on a trace instruction without reporting
+    # a hit. It can be a different site from the one that caused this stop.
+    # Record that uncertainty once per stop, without invoking any hook.
+    confirmed = {thread.GetFrameAtIndex(0).GetPC() for thread, _, _ in hits}
+    by_name = {name: bid for bid, name in tracer._bp_to_name.items()} if peers else {}
+    unconfirmed = []
+    for peer in peers:
+        frame = peer.GetFrameAtIndex(0)
+        if not frame or not frame.IsValid():
+            continue
+        pc = frame.GetPC()
+        if pc in (0, lldb.LLDB_INVALID_ADDRESS):
+            continue
+        if pc not in confirmed:
+            bid = by_name.get(frame.GetFunctionName())
+            if bid is None:
+                continue
+            bp = debugger.target.FindBreakpointByID(bid)
+            if not bp.IsValid() or not bp.IsEnabled():
+                continue
+            location = bp.FindLocationByAddress(pc)
+            if not location.IsValid() or not location.IsResolved() or not location.IsEnabled():
+                continue
+        unconfirmed.append({'tid': peer.GetThreadID(), 'pc': hex(pc)})
+
+    def record(hit):
+        details = {**hit.details, 'stop_id': stop_id}
+        if unconfirmed:
+            details['unconfirmed_threads'] = list(unconfirmed)
+            unconfirmed.clear()
+        emit(hit.category, hit.call, details)
+
     if visible is None and len(hits) == 1 and hits[0][2] and len(hits[0][1]) == 1 and not debugger.in_user_step():
         # Retain proof for Darwin's subsequent location-less hardware stop.
         bid = hits[0][1][0]
@@ -215,12 +250,13 @@ def log_trace_stop(debugger, tracer, emit):
                 debugger._traced_hardware_stop = (process.GetUniqueID(), stop_id, selected_id, pc, code, bid)
 
     for thread, ids, current in hits:
+        frame = thread.GetFrameAtIndex(0)
         for hit in tracer.return_hits(thread, process):
-            emit(hit.category, hit.call, {**hit.details, 'stop_id':stop_id})
+            record(hit)
         bid = next((bid for bid in ids if bid in tracer._bp_to_name), None)
         if bid is None:
             continue
-        hit = tracer.hit_from(thread.GetFrameAtIndex(0), process, bp_id=bid)
+        hit = tracer.hit_from(frame, process, bp_id=bid)
         if hit is None:
             continue
         if (tracer.pause_on_query and hit.details.get('symbol') in ENVIRONMENT_QUERIES
@@ -233,7 +269,7 @@ def log_trace_stop(debugger, tracer, emit):
                 if query is None or current:
                     query = thread, dict(context, stop_id=stop_id, reason='environment_query',
                                          symbol=hit.details['symbol'], text='[stop] ' + hit.call)
-        emit(hit.category, hit.call, {**hit.details, 'stop_id':stop_id})
+        record(hit)
 
     if visible is None and query is not None:
         visible, debugger.query_stop = query

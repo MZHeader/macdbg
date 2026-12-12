@@ -23,7 +23,7 @@ except ImportError as e:
 
 from ..core import investigation
 from ..core.session_controller import breakpoint_ids
-from ..core.debugger import Debugger
+from ..core.debugger import Debugger, StepError
 from ..core.disasm import disasm_around
 from ..core.events import process_output
 from ..core.registers import collect as collect_regs, edit_bytes, integer_bits, register_bytes
@@ -201,6 +201,11 @@ class AgentSession:
             if cmd in _RESUME_COMMANDS:
                 return self._dispatch_resume(cmd, args, poll_cb)
             return self._dispatch_plain(cmd, args)
+        except StepError as e:
+            self.dbg.cancel_user_step()
+            if self.dbg.instruction_trace.pending:
+                self.dbg.instruction_trace.gap(str(e))
+            return {"ok": False, "error": str(e)}
         except SessionError as e:
             return {"ok": False, "error": str(e)}
         except (KeyError, ValueError, TypeError) as e:

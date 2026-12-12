@@ -56,6 +56,14 @@
     return result;
   }
   function hex(bytes) { return bytes.map(b => b.toString(16).padStart(2,'0')).join(' '); }
+  function hexAddress(value) {
+    if (value == null || value === '') return '';
+    if (typeof value === 'string' && /^(?:0x[0-9a-f]+|\d+)$/i.test(value)) {
+      return '0x' + BigInt(value).toString(16);
+    }
+    if (!Number.isSafeInteger(value)) return 'unavailable';
+    return (value < 0 ? '-0x' : '0x') + Math.abs(value).toString(16);
+  }
   function parseHex(text) {
     const value = text.trim().replace(/^0x/i,'').replace(/\s/g,'');
     if (!value || value.length % 2 || !/^[\da-f]+$/i.test(value)) throw new Error('Enter complete hexadecimal bytes, for example 41 42 43.');
@@ -128,23 +136,68 @@
               changed:!!change && observed && before[name] != null && after != null};
     });
   }
+  // Index each edge once. Walking the entire edge list for every block
+  // stalls the UI on the largest graph page.
+  function graphLayout({blocks, edges}, overview = false) {
+    const outgoing = new Map(blocks.map(block => [block.addr, []]));
+    for (const edge of edges) outgoing.get(edge.from)?.push(edge);
+    const levels = new Map(), queue = [], groups = [];
+    if (blocks.length) {
+      levels.set(blocks[0].addr, 0);
+      queue.push(blocks[0].addr);
+    }
+    for (let i = 0; i < queue.length; i++) {
+      const from = queue[i];
+      for (const {to} of outgoing.get(from)) {
+        if (!outgoing.has(to) || levels.has(to)) continue;
+        levels.set(to, levels.get(from) + 1);
+        queue.push(to);
+      }
+    }
+    // Keep address order within a level and put disconnected blocks last.
+    for (const block of blocks) {
+      const level = levels.get(block.addr);
+      if (level != null) (groups[level] ??= []).push(block);
+    }
+    for (const block of blocks) {
+      if (!levels.has(block.addr)) groups.push([block]);
+    }
+    const positions = new Map();
+    let width = 800, y = 20;
+    for (const group of groups) {
+      let rowHeight = 0;
+      group.forEach((block, i) => {
+        const h = overview ? 65 : Math.min(320, 60 + block.instructions.length * 20);
+        positions.set(block.addr, {x:30 + i * 390, y, w:330, h});
+        rowHeight = Math.max(rowHeight, h);
+      });
+      width = Math.max(width, group.length * 390);
+      y += rowHeight + 55;
+    }
+    return {positions, outgoing, width, height:y + 20};
+  }
+
   function operandAddress(state, addr, selected) {
     if (state?.process_state !== 'stopped') return null;
     const row = state.disasm.find(r=>r.addr === addr);
     if (!row) return null;
     const live = state.frame_index === 0 && addr === state.pc;
+    const info = state.instruction_info;
+    const context = live && info?.live && info.addr === addr;
     if (!selected) {
       // An immediate inside brackets is an offset, never a jump destination.
       const direct = row.ops.filter(([,cls])=>cls==='op-hex').at(-1);
       if (direct) return direct[0];
-      const info = state.instruction_info;
-      if (live && info?.live && info.addr === addr) {
-        return info.links.find(link => link.pane === 'memory' || link.label === 'Indirect target register')?.addr ?? null;
+      if (context) {
+        return info.links.find(link => link.pane === 'memory' || link.pane === 'disasm')?.addr ?? null;
       }
       return null;
     }
     if (/^0x[0-9a-f]+$/i.test(selected)) return selected;
     if (!live || !/^(?:[wx]\d+|fp|lr|sp)$/.test(selected)) return null;
+    if (context && selected === info.target_register) {
+      return info.links.find(link => link.pane === 'disasm')?.addr ?? null;
+    }
     const key = selected.replace(/^w/,'x');
     const name = ({x29:'fp',x30:'lr'})[key] || key;
     const value = state.registers.find(r=>r.name === name || r.name === key)?.value;
@@ -234,6 +287,7 @@
   }
   function matchesTraceResult(call, filter) {
     if (filter === 'all') return true;
+    if (filter === 'gaps') return !!(call.entry?.unconfirmed_threads?.length || call.result?.unconfirmed_threads?.length);
     if (filter === 'returned') return !!call.result;
     const kind = traceResult(call).kind;
     if (filter === 'missing') return kind === 'entry' || kind === 'unavailable';
@@ -304,7 +358,7 @@
       return (alternate?' block-alt':'')+(padding?' padding-insn':'');
     });
   }
-  const api={stopSummary,navigationTrail,registerGroups,codeStyles,traceCalls,traceResult,matchesTraceResult,zoomShortcut,zoomLevel,bindings,ACTION_INFO,DEFAULT_KEYS,X64_KEYS,hex,parseHex,range,historyPush,historyRegisters,pointerAt,operandAddress,selectionFocus,typedSelection,matchesDump,followDestination,pageKey,typed,keyName,matches,encodeUtf16,decodeUtf16Edit};
+  const api={hexAddress,graphLayout,stopSummary,navigationTrail,registerGroups,codeStyles,traceCalls,traceResult,matchesTraceResult,zoomShortcut,zoomLevel,bindings,ACTION_INFO,DEFAULT_KEYS,X64_KEYS,hex,parseHex,range,historyPush,historyRegisters,pointerAt,operandAddress,selectionFocus,typedSelection,matchesDump,followDestination,pageKey,typed,keyName,matches,encodeUtf16,decodeUtf16Edit};
   if (typeof module!=='undefined' && module.exports) module.exports=api;
   else root.MacdbgWorkspaceModel=api;
 })(typeof window!=='undefined'?window:globalThis);

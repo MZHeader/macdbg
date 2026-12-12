@@ -72,6 +72,7 @@ class Engine:
         self._trace_lock = threading.Lock()
         self.trace_log = TraceLog(self.dbg.log_directory)
         self._strings_bin: List = []
+        self._image_page = {}
         self._strings_live: List = []
         self._string_scan = {}
         self._search_last: Optional[bytes] = None
@@ -264,15 +265,26 @@ class Engine:
             # Launch can fail or the process can exit before reaching main.
             self._emit_state()
 
-    def _extract_bin_strings(self, run_id) -> None:
+    def _extract_bin_strings(self, run_id, offset=0, query='') -> None:
         if not self.dbg.run or self.dbg.run.id != run_id:
             return
+        size = 4000
         try:
-            self._strings_bin = self.dbg.extract_strings(min_len=5, limit=4000, with_encoding=True)
+            if offset < 0 or not isinstance(query, str) or len(query) > 1024:
+                raise ValueError('Invalid image string query')
+            rows = self.dbg.extract_strings(min_len=5, limit=size + 1, with_encoding=True,
+                                            offset=offset, query=query)
         except Exception as error:
             self._console("[strings] " + str(error), error=True)
             return
+        self._strings_bin = rows[:size]
+        self._image_page = {'offset': offset, 'query': query, 'count': len(self._strings_bin),
+                            'previous': max(0, offset - size) if offset else None,
+                            'next': offset + size if len(rows) > size else None}
         self._emit(self._strings_snapshot())
+
+    def _c_image_strings(self, args):
+        self._extract_bin_strings(args['run_id'], int(args.get('offset', 0)), args.get('query', ''))
 
     def _strings_snapshot(self):
         """Send the string table only on change or subscriber reconnect."""
@@ -280,7 +292,7 @@ class Engine:
         rows.extend(["live", hex(a), len(s), s, hit['encoding'], hit['region']]
                     for (a, s), hit in zip(self._strings_live, self._string_scan.get('hits', [])))
         return {"t": "strings_snapshot", "run_id": self.dbg.run.id if self.dbg.run else None,
-                "rows": rows}
+                "rows": rows, "image_page": self._image_page}
 
     # ---- event fan-out -------------------------------------------------------
     def subscribe(self) -> "queue.Queue":
@@ -972,12 +984,10 @@ class Engine:
             else:
                 self._console("[restart] " + self._describe_stop())
             self._maybe_start_interpose_reader()
-            if not self._strings_bin:
-                self.submit(self._extract_bin_strings, self.dbg.run.id)
+            self.submit(self._extract_bin_strings, self.dbg.run.id)
         elif proc and proc.IsValid() and proc.GetState() == lldb.eStateExited:
             self._console(self._describe_exit(during_launch=True), error=True)
         self._emit_state()
-        self._emit(self._strings_snapshot())
 
     def _c_toggle_bp(self, a):
         addr = self._addr(a) if a.get("addr") is not None else self.dbg.pc()
@@ -1894,6 +1904,9 @@ class Engine:
     def _reset_locations(self):
         self._search_last, self._search_hits, self._search_pos = None, [], 0
         self._view_frame = None
+        # Image strings also contain load addresses from the previous run.
+        self._strings_bin = []
+        self._image_page = {}
         self._strings_live = []
         self._string_scan = {}
 
@@ -1912,7 +1925,6 @@ class Engine:
         self._resuming = False
         self._forget_stop_event_identity()
         self._prev_regs = {}
-        self._strings_bin = self._strings_live = []
         self._mem_follow = self._disasm_follow = None
         self._all_anti_requested = False
         self._preset_prior = set()
@@ -2124,6 +2136,7 @@ Engine._COMMANDS = {
     "bp_condition": Engine._c_bp_condition, "bp_commands": Engine._c_bp_commands,
     "watch_set": Engine._c_watch_set, "watch_clear": Engine._c_watch_clear,
     "search": Engine._c_search, "scan_strings": Engine._c_scan_strings,
+    "image_strings": Engine._c_image_strings,
     "defense": Engine._c_defense, "trace_toggle": Engine._c_trace_toggle,
     "timing_rule_add": Engine._c_timing_rule_add,
     "timing_rule_remove": Engine._c_timing_rule_remove,

@@ -6,6 +6,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import lldb
+
 from GUI.server.engine import Engine
 from GUI.server.workspace import Workspace
 from macdbg.agent.session import AgentSession
@@ -29,6 +31,14 @@ class LLDBParityTests(unittest.TestCase):
         result = agent.start()
         self.assertTrue(result['ok'], result)
         return agent
+
+    def step_to(self, session, address):
+        for _ in range(48):
+            if session.dbg.pc() == address:
+                return
+            result = session.dispatch('step_in', {'timeout': 5})
+            self.assertEqual(result.get('event'), 'stop', result)
+        self.fail(f'Did not reach {address:#x}')
 
     def test_register_bank_and_images_match_lldb_commands(self):
         s = self.session('register_fixture')
@@ -107,6 +117,109 @@ class LLDBParityTests(unittest.TestCase):
                 value = int.from_bytes(ws.register_bytes(reg),'little')
                 expected = f'{reg} ← {value:#x}' if mnemonic == 'adr' else f'→ {reg} = {value:#x}'
                 self.assertIn(expected, ' '.join(info['lines']))
+
+    def test_simd_and_ordered_transfers_match_lldb_memory_and_history(self):
+        s = self.session('transfer_fixture')
+        d = s.dbg
+        code = Workspace(d, s._hidden_bp_ids).code
+        trace = d.instruction_trace
+        trace.start()
+        transfers = []
+        widths = (8, 1, 2, 8, 1, 2, 16, 32, 64, 1, 6, 4, 16, 12, 32, 16, 4, 8)
+        for _ in range(32):
+            pc = d.pc()
+            info = code.info(pc)
+            mn = info['mn']
+            if mn == 'ret':
+                break
+            if mn.startswith(('ld', 'st')):
+                write = mn.startswith('st')
+                base = d.frame().FindRegister('x1' if write else 'x0').GetValueAsUnsigned()
+                width = widths[len(transfers)]
+                before = d.process.ReadMemory(base, width, lldb.SBError())
+                self.assertEqual(len(before), width)
+                self.assertTrue(info['links'], info)
+                self.assertEqual(info['links'][0]['addr'], hex(base))
+                self.assertIn('Memory: ' + before.hex(' '), info['lines'])
+            result = s.dispatch('step_in', {'timeout': 5})
+            self.assertEqual(result.get('event'), 'stop', result)
+            if mn.startswith(('ld', 'st')):
+                after = d.process.ReadMemory(base, width, lldb.SBError())
+                transfers.append((pc, hex(base), width, 'write' if write else 'read',
+                                  before.hex(), after.hex()))
+            elif mn == 'bic':
+                self.assertNotIn((pc, d.pc()), trace.edges)
+        self.assertEqual(len(transfers), len(widths))
+        records = [row for row in trace.query()['rows'] if row['type'] == 'instruction']
+        self.assertEqual([(int(row['pc'], 16), m['address'], m['size'], m['access'], m['before'], m['after'])
+                          for row in records for m in row['memory']], transfers)
+        self.assertTrue(all(row['outcome'] == 'stepped' for row in records))
+        branch, = [row for row in records if row['mnemonic'] == 'cbz']
+        self.assertIsNone(branch['branch']['taken'])
+        self.assertEqual(s.dispatch('continue', {'timeout': 5})['exit']['code'], 0)
+
+    def test_indirect_targets_remain_distinct_in_stripped_code(self):
+        s = self.session('dispatch_fixture')
+        d = s.dbg
+        code = Workspace(d, s._hidden_bp_ids).code
+        calls = []
+        for _ in range(64):
+            if d.frame().GetModule().GetFileSpec() != d.target.GetExecutable():
+                break
+            pc = d.pc()
+            info = code.info(pc)
+            code.arm_observation()
+            result = s.dispatch('step_in', {'timeout': 5})
+            self.assertEqual(result.get('event'), 'stop', result)
+            code.observe_stop()
+            if info['mn'].startswith(('blr', 'ret')):
+                self.assertEqual(int(info['links'][0]['addr'], 16), d.pc())
+                if info['mn'].startswith('blr'):
+                    calls.append((pc, d.pc()))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][0], calls[1][0])
+        self.assertNotEqual(calls[0][1], calls[1][1])
+        self.assertEqual(code.observed, set(calls))
+        graph = code.graph(calls[0][0])
+        self.assertEqual({e['to'] for e in graph['edges'] if e['source'] == 'observed single step'},
+                         {dst for _, dst in calls})
+        self.assertEqual(s.dispatch('continue', {'timeout': 5})['exit']['code'], 0)
+
+    def test_step_over_without_function_starts_respects_user_breakpoints(self):
+        s = self.session('dispatch_fixture')
+        d = s.dbg
+        code = Workspace(d, s._hidden_bp_ids).code
+        direct = [row['addr'] for row in code.instructions(d.pc(), 32) if row['mn'] == 'bl']
+        self.assertEqual(len(direct), 2)
+        # Stop inside the first call. The second call must finish at PC+4.
+        indirect = next(row['addr'] for row in code.instructions(d.pc(), 40)
+                        if row['mn'].startswith('blr'))
+        bp = d.target.BreakpointCreateByAddress(indirect)
+        self.step_to(s, direct[0])
+        self.assertEqual(s.dispatch('step_over', {'timeout': 5})['event'], 'stop')
+        self.assertEqual(d.pc(), indirect)
+        self.assertEqual(d.frame().GetThread().GetStopReason(), lldb.eStopReasonBreakpoint)
+        self.assertTrue(d.target.BreakpointDelete(bp.GetID()))
+        for call in (indirect, direct[1]):
+            self.step_to(s, call)
+            result = s.dispatch('step_over', {'timeout': 5})
+            self.assertEqual(result.get('event'), 'stop', result)
+            self.assertEqual(d.pc(), call + 4)
+        self.assertEqual(s.dispatch('continue', {'timeout': 5})['exit']['code'], 0)
+
+    def test_step_out_after_a_verified_call_without_function_starts(self):
+        s = self.session('dispatch_fixture')
+        code = Workspace(s.dbg, s._hidden_bp_ids).code
+        rows = code.instructions(s.dbg.pc(), 40)
+        direct = next(r['addr'] for r in rows if r['mn'] == 'bl')
+        indirect = next(r['addr'] for r in rows if r['mn'].startswith('blr'))
+        for call in (direct, indirect):
+            self.step_to(s, call)
+            self.assertEqual(s.dispatch('step_in', {'timeout': 5})['event'], 'stop')
+            result = s.dispatch('step_out', {'timeout': 5})
+            self.assertEqual(result.get('event'), 'stop', result)
+            self.assertEqual(s.dbg.pc(), call + 4)
+        self.assertEqual(s.dispatch('continue', {'timeout': 5})['exit']['code'], 0)
 
     def test_gui_shows_every_location_of_a_logical_breakpoint(self):
         e = Engine(str(FIXTURE_DIR / 'ui_fixture'), [])

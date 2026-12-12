@@ -22,6 +22,7 @@ class TraceLog:
             self.row_sizes = deque(maxlen=self.capacity)
             self.live_bytes = 0
             self.count = 0
+            self.unconfirmed_peers = 0
             self.epoch = uuid.uuid4().hex
             self.path = None
 
@@ -41,6 +42,7 @@ class TraceLog:
             with os.fdopen(os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600), "a") as file:
                 file.write(serialized + "\n")
             self.count += 1
+            self.unconfirmed_peers += len(row.get('unconfirmed_threads', ()))
             size = len(serialized)
             while self.rows and (len(self.rows) >= self.capacity
                                  or self.live_bytes + size > self.capacity_bytes):
@@ -54,5 +56,6 @@ class TraceLog:
     def snapshot(self, since=0):
         with self.lock:
             return {"hits": [r for r in self.rows if r["n"] > since],
+                    "unconfirmed_peers": self.unconfirmed_peers,
                     "total": self.count, "epoch": self.epoch, "path": self.path,
                     "first_available": self.rows[0]["n"] if self.rows else self.count + 1}

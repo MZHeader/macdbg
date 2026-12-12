@@ -13,7 +13,14 @@ FRAMEWORKS := -framework CoreFoundation -framework IOKit
 all: $(BUILD)/workflow_fixture
 all: $(BUILD)/ui_fixture
 all: $(BUILD)/register_fixture
+all: $(BUILD)/transfer_fixture $(BUILD)/dispatch_fixture
 all: $(BUILD)/environment_fixture
+
+$(BUILD)/transfer_fixture: transfer_fixture.S | $(BUILD)
+	clang $(CFLAGS) $< -o $@
+
+$(BUILD)/dispatch_fixture: dispatch_fixture.c | $(BUILD)
+	clang -arch arm64 -O2 -g0 -Wall -Wextra -Wl,-x,-no_function_starts $< -o $@
 
 $(BUILD)/register_fixture: register_fixture.S | $(BUILD)
 	clang $(CFLAGS) $< -o $@
